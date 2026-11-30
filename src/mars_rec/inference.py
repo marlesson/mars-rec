@@ -46,6 +46,7 @@ from mars_rec.data.dataset import (
     preprocess_interactions_data_frame,
 )
 from mars_rec.evaluation import RankingResult, build_ranking_queries, evaluate_rankings
+from mars_rec.evaluation import compute_roc_auc as evaluation_roc_auc
 from mars_rec.filtering import CandidateProvider
 from mars_rec.meta_config import ProjectConfig, IOType
 from mars_rec.torch.data import NoAutoCollationDataLoader, FasterBatchSampler
@@ -506,74 +507,24 @@ def _collect_logits_and_targets(
 def compute_roc_auc(
     all_logits: torch.Tensor,
     all_targets: torch.Tensor,
-    loss_function: str = "ce",
+    loss_function: Optional[str] = None,
 ) -> Dict[str, float]:
-    """Compute ROC-AUC from raw model logits and integer targets.
+    """Compute ROC-AUC from raw model outputs and integer targets.
+
+    Thin wrapper around :func:`mars_rec.evaluation.compute_roc_auc`, kept for
+    backward compatibility.
 
     Args:
         all_logits: ``[N, C]`` for multi-class or ``[N]`` for binary.
         all_targets: ``[N]`` integer class labels.
-        loss_function: The loss used during training (determines
-            whether sigmoid is applied for binary).
+        loss_function: Ignored. ROC-AUC depends only on the order of the
+            scores, so no loss-specific transform is applied.
 
     Returns:
         ``{"roc_auc_ovr": ...}`` for multi-class or
-        ``{"roc_auc": ...}`` for binary.
+        ``{"roc_auc": ...}`` for binary (``{}`` when undefined).
     """
-    from sklearn.metrics import roc_auc_score
-
-    y_true = all_targets.numpy().astype(int)
-    is_multiclass = all_logits.dim() == 2 and all_logits.size(1) > 1
-    results: Dict[str, float] = {}
-
-    try:
-        if is_multiclass:
-            y_probs = torch.softmax(all_logits, dim=1).numpy()
-            n_classes = y_probs.shape[1]
-            present_classes = np.unique(y_true)
-
-            if len(present_classes) < 2:
-                logger.warning("ROC-AUC skipped: fewer than 2 classes in dataset")
-                return {}
-
-            y_true_onehot = np.zeros((len(y_true), n_classes), dtype=int)
-            y_true_onehot[np.arange(len(y_true)), y_true] = 1
-
-            results["roc_auc_ovr"] = float(
-                roc_auc_score(
-                    y_true_onehot[:, present_classes],
-                    y_probs[:, present_classes],
-                    multi_class="ovr",
-                    average="macro",
-                )
-            )
-        else:
-            # Same guard as SupervisedModelTraining._compute_roc_auc: sklearn
-            # returns NaN here, which json.dump writes as invalid ``NaN``.
-            if len(np.unique(y_true)) < 2:
-                logger.warning("ROC-AUC skipped: only one class present in y_true (undefined)")
-                return {}
-
-            logit_losses = {
-                "bce_logits",
-                "bce_logits_smooth",
-                "ce",
-                "focal_loss",
-                "bpr",
-                "ranknet",
-                "lambdarank",
-            }
-            if loss_function in logit_losses:
-                y_scores = torch.sigmoid(all_logits).numpy()
-            else:
-                y_scores = all_logits.numpy()
-            y_scores = np.clip(y_scores, 0.0, 1.0)
-
-            results["roc_auc"] = float(roc_auc_score(y_true, y_scores))
-    except Exception as e:
-        logger.exception("ROC-AUC computation failed: %s", e)
-
-    return results
+    return evaluation_roc_auc(all_logits, all_targets)
 
 
 # ---------------------------------------------------------------------------

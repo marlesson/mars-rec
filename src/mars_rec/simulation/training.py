@@ -97,6 +97,7 @@ from mars_rec.evaluation import (
     DEFAULT_KS,
     InteractionHistory,
     build_ranking_queries,
+    compute_roc_auc,
     evaluate_rankings,
     positive_mask,
 )
@@ -2033,19 +2034,17 @@ class SupervisedModelTraining(TorchModelTraining):
         return self.test_dataset
 
     def _compute_roc_auc(self) -> Dict[str, float]:
-        """Compute ROC-AUC on the test set.
+        """Compute ROC-AUC on the test set with :func:`mars_rec.evaluation.compute_roc_auc`.
 
-        For multi-class models (output shape [B, C]), uses One-vs-Rest
-        macro-averaged ROC-AUC with softmax probabilities.
-        For binary models (output shape [B]), uses standard ROC-AUC.
+        Binary ROC-AUC on the raw scores for one-score-per-row models,
+        macro one-vs-rest ROC-AUC on softmax probabilities for ``[B, C]``
+        logits. Skipped for embedding losses.
 
         Honours ``sample_size_eval``: when set and smaller than the test
         set, runs the forward pass on a deterministic subsample (same
         ``random_state=self.seed`` used by ``_save_test_set_predictions``)
         so enabling ``--ranking-metrics`` doesn't double the test-time cost.
         """
-        from sklearn.metrics import roc_auc_score
-
         if self.loss_function in _EMBEDDING_LOSSES:
             # forward() returns query embeddings [N, D], not class scores.
             logger.info("ROC-AUC skipped: not defined for embedding losses (%s)", self.loss_function)
@@ -2053,53 +2052,7 @@ class SupervisedModelTraining(TorchModelTraining):
 
         # Same forward pass as the test-set plots when no subsample is drawn.
         all_logits, all_targets = self._forward_dataset(self._get_roc_auc_dataset())  # [N, C] or [N], [N]
-        y_true = all_targets.numpy().astype(int)
-
-        is_multiclass = all_logits.dim() == 2 and all_logits.size(1) > 1
-        results = {}
-
-        try:
-            if is_multiclass:
-                # Softmax → probabilities [N, C]
-                y_probs = torch.softmax(all_logits, dim=1).numpy()
-                n_classes = y_probs.shape[1]
-
-                # Filter to classes actually present in y_true
-                present_classes = np.unique(y_true)
-                if len(present_classes) < 2:
-                    logger.warning("ROC-AUC skipped: fewer than 2 classes in test set")
-                    return {}
-
-                # One-hot encode targets for present classes only
-                y_true_onehot = np.zeros((len(y_true), n_classes), dtype=int)
-                y_true_onehot[np.arange(len(y_true)), y_true] = 1
-
-                results["roc_auc_ovr"] = float(
-                    roc_auc_score(
-                        y_true_onehot[:, present_classes],
-                        y_probs[:, present_classes],
-                        multi_class="ovr",
-                        average="macro",
-                    )
-                )
-            else:
-                # Binary: sigmoid → probability
-                if len(np.unique(y_true)) < 2:
-                    logger.warning("ROC-AUC skipped: only one class present in y_true (undefined)")
-                    return {}
-
-                logit_losses = {"bce_logits", "bce_logits_smooth", "ce", "focal_loss"}
-                if self.loss_function in logit_losses:
-                    y_scores = torch.sigmoid(all_logits).numpy()
-                else:
-                    y_scores = all_logits.numpy()
-                y_scores = np.clip(y_scores, 0.0, 1.0)
-
-                results["roc_auc"] = float(roc_auc_score(y_true, y_scores))
-        except Exception as e:
-            logger.exception("ROC-AUC computation failed: %s", e)
-
-        return results
+        return compute_roc_auc(all_logits, all_targets)
 
     def after_fit(self):
         """Run the base hook, then score the test split.

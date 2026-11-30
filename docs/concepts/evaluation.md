@@ -72,6 +72,14 @@ personalisation. The training log prints the model and baseline side by side:
   coverage@10              0.4569     0.4478
 ```
 
+## ROC-AUC
+
+With `ranking_metrics=True` the test rows (positives and negatives) are also scored for ROC-AUC by
+[`compute_roc_auc`][mars_rec.evaluation.compute_roc_auc]. It reports binary `roc_auc` for one score per
+row and macro one-vs-rest `roc_auc_ovr` for `[N, C]` logits. ROC-AUC depends only on the order of the
+scores, so binary scores are used exactly as the model returns them, whatever the loss. No sigmoid or
+clipping is applied, either of which would turn distinct scores into ties.
+
 ## Where the results go
 
 | File | Keys |

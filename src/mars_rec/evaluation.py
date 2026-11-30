@@ -54,15 +54,25 @@ The two popularity metrics need training interactions and are omitted when
 none are available. :func:`evaluate_rankings` also scores a
 **most-popular baseline** on the same queries and candidates, which gives
 the model's numbers a reference point.
+
+ROC-AUC
+-------
+
+:func:`compute_roc_auc` scores the model's raw outputs over the test rows
+(positives *and* negatives): binary ROC-AUC for one score per row, macro
+one-vs-rest ROC-AUC over softmax probabilities for ``[N, C]`` logits.
 """
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_KS: Tuple[int, ...] = (5, 10, 20)
 
@@ -516,3 +526,59 @@ def evaluate_rankings(
         top_scores=top_scores,
         n_candidates=n_cand,
     )
+
+
+# ---------------------------------------------------------------------------
+# ROC-AUC
+# ---------------------------------------------------------------------------
+
+
+def _to_numpy(values: Any) -> np.ndarray:
+    if hasattr(values, "detach"):
+        values = values.detach().cpu().numpy()
+    return np.asarray(values)
+
+
+def compute_roc_auc(scores: Any, targets: Any) -> Dict[str, float]:
+    """ROC-AUC of the model's raw outputs (array or tensor).
+
+    - **Binary** (``scores`` is ``[N]`` or ``[N, 1]``): ``{"roc_auc": ...}``.
+      ROC-AUC depends only on the order of the scores, so they are used as
+      returned by the model, whatever the loss: no sigmoid (it saturates to
+      exactly 1.0 in float32 for large logits, creating ties) and no clipping
+      (it flattens every out-of-range score into a tie).
+    - **Multi-class** (``scores`` is ``[N, C]`` logits, ``targets`` class
+      indices): ``{"roc_auc_ovr": ...}``, the macro one-vs-rest ROC-AUC over
+      the softmax probabilities of the classes present in ``targets``.
+
+    Returns ``{}`` when the metric is undefined (fewer than two classes in
+    ``targets``) or cannot be computed (the error is logged).
+
+    :param scores: Model output, ``[N]`` / ``[N, 1]`` or ``[N, C]``.
+    :param targets: ``[N]`` integer labels (binary 0/1, or class indices).
+    """
+    from sklearn.metrics import roc_auc_score
+
+    scores = _to_numpy(scores).astype(np.float64)
+    y_true = _to_numpy(targets).astype(np.int64).ravel()
+    present_classes = np.unique(y_true)
+    if len(present_classes) < 2:
+        logger.warning("ROC-AUC skipped: fewer than 2 classes in the targets (undefined)")
+        return {}
+
+    try:
+        if scores.ndim == 2 and scores.shape[1] > 1:
+            shifted = scores - scores.max(axis=1, keepdims=True)
+            probs = np.exp(shifted)
+            probs /= probs.sum(axis=1, keepdims=True)
+            y_onehot = np.zeros(scores.shape, dtype=np.int64)
+            y_onehot[np.arange(len(y_true)), y_true] = 1
+            return {
+                "roc_auc_ovr": float(
+                    roc_auc_score(y_onehot[:, present_classes], probs[:, present_classes], average="macro")
+                )
+            }
+        return {"roc_auc": float(roc_auc_score(y_true, scores.ravel()))}
+    except Exception as e:  # noqa: BLE001 — a failed metric must not fail the run
+        logger.exception("ROC-AUC computation failed: %s", e)
+        return {}
