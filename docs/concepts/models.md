@@ -68,10 +68,29 @@ The expected output depends on the loss function:
 | `ce`, `nll` | `[batch_size, n_items]` | Scores over the item vocabulary (next-item models) |
 | `infonce`, `cosine_similarity`, `hardneg_infonce` | embeddings | Use with `EmbeddingRecommenderLightningModule` |
 
-!!! warning "`RuntimeError: target size != input size`"
-    This is the most common error and is almost always a shape mismatch. If your last layer
-    returns `[batch_size, 1]`, add `.squeeze(-1)`. For `ce`, return the `[batch_size, n_items]`
-    logits **without** squeezing.
+!!! warning "Shape mismatches"
+    If your last layer returns `[batch_size, 1]`, add `.squeeze(-1)`. For `ce`, return the
+    `[batch_size, n_items]` logits **without** squeezing. A `[batch_size, 1]` output is not always an
+    error: with `mse` it broadcasts against the `[batch_size]` target into a `[batch_size, batch_size]`
+    loss and trains on the wrong objective.
+
+## Contract check before training
+
+Before the first epoch, training runs
+[`validate_model_contract`][mars_rec.model.contract.validate_model_contract] on 8 training rows. It
+raises [`ModelContractError`][mars_rec.model.contract.ModelContractError] when:
+
+- `forward()` does not accept the number of inputs the dataset yields. The message lists the input
+  columns in order.
+- The forward pass fails. The message lists each input's column, shape and dtype.
+- The output shape does not fit the loss: exactly `[batch_size]` for `bce`, `bce_logits`,
+  `bce_logits_smooth`, `mse` and `implicit_feedback_bce`, and `[batch_size, C]` for `ce` and `nll`, with
+  `C` above every target index.
+- The training step (loss, auxiliary loss, metrics) fails, or the loss is not a scalar.
+
+Other losses (ranking, embedding, custom) are checked through the training step only. The check runs
+in `eval()` mode without gradients and restores every random generator, so training gives exactly the
+same results with or without it. Override `SupervisedModelTraining.validate_model` to customise it.
 
 ## Sequence models
 

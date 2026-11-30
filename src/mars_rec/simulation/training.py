@@ -104,6 +104,7 @@ from mars_rec.evaluation import (
 from mars_rec.filtering import AvailableItemsColumnProvider, CandidateProvider
 from mars_rec.meta_config import IOType, ProjectConfig
 from mars_rec.model.abstract import RecommenderModule
+from mars_rec.model.contract import preserved_random_state, validate_model_contract
 from mars_rec.torch.data import NoAutoCollationDataLoader, FasterBatchSampler
 from mars_rec.torch.init import lecun_normal_init, he_init
 from mars_rec.torch.lightning_module import (
@@ -416,12 +417,30 @@ class _BaseModelTraining(luigi.Task, metaclass=abc.ABCMeta):
                 columns.append(c)
         return columns
 
+    def _read_split_csv(self, path: str) -> pd.DataFrame:
+        """Read the :attr:`dataset_read_columns` of a split CSV.
+
+        :raises ValueError: naming the ``ProjectConfig`` columns the file lacks
+            and the columns it has, before pandas parses anything.
+        """
+        expected = self.dataset_read_columns
+        header = list(pd.read_csv(path, nrows=0).columns)
+        missing = [c for c in expected if c not in header]
+        if missing:
+            raise ValueError(
+                f"{os.path.basename(path)} lacks column(s) {missing} that project '{self.project}' declares "
+                f"(user/item/output/other_input/metadata/available_items/sample_keys columns). "
+                f"The file has: {header}. Fix the ProjectConfig column names or the data-preparation task "
+                f"(re-run it with --no-cache after changing it)."
+            )
+        return pd.read_csv(path, usecols=expected)
+
     @property
     def train_data_frame(self) -> pd.DataFrame:
         if not hasattr(self, "_train_data_frame"):
             logger.info("Loading train data frame: %s", self.train_data_frame_path)
             self._train_data_frame = preprocess_interactions_data_frame(
-                pd.read_csv(self.train_data_frame_path, usecols=self.dataset_read_columns), self.project_config
+                self._read_split_csv(self.train_data_frame_path), self.project_config
             )
 
             # Snapshot the RAW values of sample_keys_columns BEFORE
@@ -444,7 +463,7 @@ class _BaseModelTraining(luigi.Task, metaclass=abc.ABCMeta):
         if not hasattr(self, "_val_data_frame"):
             logger.info("Loading val data frame: %s", self.val_data_frame_path)
             self._val_data_frame = preprocess_interactions_data_frame(
-                pd.read_csv(self.val_data_frame_path, usecols=self.dataset_read_columns), self.project_config
+                self._read_split_csv(self.val_data_frame_path), self.project_config
             )
 
             transform_with_indexing(self._val_data_frame, self.index_mapping, self.project_config)
@@ -456,7 +475,7 @@ class _BaseModelTraining(luigi.Task, metaclass=abc.ABCMeta):
         if not hasattr(self, "_test_data_frame"):
             logger.info("Loading test data frame: %s", self.test_data_frame_path)
             self._test_data_frame = preprocess_interactions_data_frame(
-                pd.read_csv(self.test_data_frame_path, usecols=self.dataset_read_columns), self.project_config
+                self._read_split_csv(self.test_data_frame_path), self.project_config
             )
 
             transform_with_indexing(self._test_data_frame, self.index_mapping, self.project_config)
@@ -466,8 +485,8 @@ class _BaseModelTraining(luigi.Task, metaclass=abc.ABCMeta):
     def get_data_frame_for_indexing(self) -> pd.DataFrame:
         return pd.concat(
             [
-                pd.read_csv(self.train_data_frame_path, usecols=self.dataset_read_columns),
-                pd.read_csv(self.val_data_frame_path, usecols=self.dataset_read_columns),
+                self._read_split_csv(self.train_data_frame_path),
+                self._read_split_csv(self.val_data_frame_path),
             ]
         ).drop_duplicates()
 
@@ -839,6 +858,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         train_loader = self.get_train_generator()
         val_loader = self.get_val_generator()
         module = self.create_module()
+        self.validate_model(module)
 
         summary_path = ensure_parent_dir(get_summary_path(self.task_dir))
         with open(summary_path, "w") as summary_file:
@@ -931,6 +951,27 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         self._save_eval_results(self._eval_results_dict())
         self._save_metadata()
         self.cache_cleanup()
+
+    def validate_model(self, module: nn.Module, n_rows: int = 8) -> None:
+        """Fail fast when ``module`` does not fit the project's columns or the loss.
+
+        Runs :func:`mars_rec.model.contract.validate_model_contract` on the
+        first ``n_rows`` training rows: ``forward()`` signature, a forward
+        pass, the output shape for ``loss_function`` and a dry training step.
+        Random generators are restored afterwards, so training is unchanged.
+
+        :raises mars_rec.model.contract.ModelContractError: describing the mismatch.
+        """
+        with preserved_random_state():
+            n = max(1, min(n_rows, len(self.train_dataset)))
+            batch = default_convert(self.train_dataset[list(range(n))])
+        validate_model_contract(
+            self.create_lightning_module(module),
+            batch,
+            self.loss_function,
+            input_names=[c.name for c in self.project_config.input_columns],
+        )
+        logger.info("model contract OK: forward() signature, output shape for '%s', training step", self.loss_function)
 
     def get_sample_batch(self):
         """Return the inputs of the first training sample, used for ``summary.txt``."""

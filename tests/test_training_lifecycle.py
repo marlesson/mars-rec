@@ -74,7 +74,7 @@ def _build_model_and_data(seed: int = 0):
     n = 32
     user_ids = torch.randint(3, 6, (n,))
     item_ids = torch.randint(3, 7, (n,))
-    labels = torch.randint(0, 2, (n,)).float().unsqueeze(1)
+    labels = torch.randint(0, 2, (n,)).float()
     return model, idx_mapping, (user_ids, item_ids, labels)
 
 
