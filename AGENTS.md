@@ -57,6 +57,7 @@ src/mars_rec/          # Framework source code (the only installable package)
   model/
     abstract.py             # RecommenderModule — base class for ALL models
     base_model.py           # LogisticRegression — baseline model
+    contract.py             # validate_model_contract — fail-fast forward()/shape/loss checks before training
   simulation/
     training.py             # SupervisedModelTraining + run_evaluate — MAIN FILE (~2.4k lines)
   torch/
@@ -202,7 +203,7 @@ def forward(self, *features):
     return self.head(hidden)  # [batch, n_items]
 ```
 
-Mismatched shapes are the most common source of `RuntimeError: target size != input size`.
+Mismatched shapes are the most common source of `RuntimeError: target size != input size`. `SupervisedModelTraining.validate_model` (`model/contract.py`) now catches them before training: it checks the `forward()` signature against the batch, runs a forward pass and a dry training step on 8 training rows, and checks the output shape for `bce*`/`mse`/`implicit_feedback_bce` (exactly `[batch]`), `ce`/`nll` (`[batch, C]`, `C` > every target index) and `focal_loss`. It raises `ModelContractError` with the column names and batch shapes. It runs in `eval()` under `no_grad` and restores every RNG, so training is bit-identical with or without it. Split CSVs missing a declared column fail with the missing and available column names.
 
 ### 5. Index mapping
 
@@ -430,7 +431,9 @@ mars-rec visualize --task-id <ID> --mode summary         # text table
 
 | Error | Cause | Solution |
 |---|---|---|
-| `RuntimeError: target size != input size` | `forward()` returns wrong shape for the chosen loss | BCE/MSE → `[batch]` (use `.squeeze(-1)`); CE → `[batch, n_items]` |
+| `ModelContractError` before training starts | `forward()` signature or output shape does not fit the input columns / loss | Read the message: it lists the columns in order, the batch shapes and the expected output. BCE/MSE → `[batch]` (use `.squeeze(-1)`); CE → `[batch, n_items]` |
+| `RuntimeError: target size != input size` | `forward()` returns wrong shape for a loss the contract check does not cover | BCE/MSE → `[batch]` (use `.squeeze(-1)`); CE → `[batch, n_items]` |
+| `ValueError: … lacks column(s) [...]` | A `ProjectConfig` column is not in the split CSV | Fix the column name in `ProjectConfig` or the data-prep task, then re-run with `--no-cache` |
 | `ModuleNotFoundError: No module named 'examples'` (or your project package) | PYTHONPATH doesn't include project root | Run from the project root or `PYTHONPATH=. python ...` |
 | `Luigi task already DONE` | A finished run with the same parameters exists (`_SUCCESS` marker) | Use `--no-cache`, delete the output directory, or change a parameter (e.g. `--observation`) |
 | `KeyError` in index_mapping | INDEXABLE column not found in DataFrame | Verify ProjectConfig column names match the CSV |

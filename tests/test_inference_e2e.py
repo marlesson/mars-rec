@@ -190,8 +190,8 @@ class TestCollectLogitsAndTargets:
         )
         assert logits.shape[0] == 4
         assert targets.shape[0] == 4
-        # LogisticRegression: [N, 1]; binary label: [N]
-        assert logits.dim() == 2 and logits.size(1) == 1
+        # LogisticRegression: one score per row, same shape as the binary label
+        assert logits.shape == targets.shape == (4,)
 
 
 # ---------------------------------------------------------------------------

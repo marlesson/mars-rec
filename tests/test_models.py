@@ -65,7 +65,7 @@ class TestLogisticRegression:
         user_ids = torch.tensor([1, 2, 3])
         item_ids = torch.tensor([1, 2, 3])
         output = model(user_ids, item_ids)
-        assert output.shape == torch.Size([3, 1])
+        assert output.shape == torch.Size([3])
 
     def test_output_in_zero_one_range(self, project_config, index_mapping):
         model = LogisticRegression(project_config, index_mapping, n_factors=8)
@@ -115,7 +115,7 @@ class TestLogisticRegression:
         user_ids = torch.tensor([1])
         item_ids = torch.tensor([1])
         output = model(user_ids, item_ids)
-        assert output.shape == torch.Size([1, 1])
+        assert output.shape == torch.Size([1])
 
     def test_bias_initialized_to_point_one(self, project_config, index_mapping):
         model = LogisticRegression(project_config, index_mapping, n_factors=8)
@@ -135,7 +135,7 @@ class TestLogisticRegression:
         user_ids = torch.randint(1, 5, (batch_size,))
         item_ids = torch.randint(1, 4, (batch_size,))
         output = model(user_ids, item_ids)
-        assert output.shape == torch.Size([batch_size, 1])
+        assert output.shape == torch.Size([batch_size])
 
     def test_context_representation_ignored(self, project_config, index_mapping):
         model = LogisticRegression(project_config, index_mapping, n_factors=8)

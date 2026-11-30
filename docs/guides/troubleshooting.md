@@ -2,7 +2,9 @@
 
 | Error | Cause | Solution |
 |---|---|---|
+| `ModelContractError` before the first epoch | `forward()` does not fit the input columns or the loss | The message lists the columns in order, the batch shapes and the expected output. See [Contract check](../concepts/models.md#contract-check-before-training) |
 | `RuntimeError: target size != input size` | `forward()` returns the wrong shape for the loss | BCE / MSE-style losses expect `[batch]` (add `.squeeze(-1)`). `ce` expects `[batch, n_items]`. See [Models](../concepts/models.md#forward-output-shape) |
+| `ValueError: … lacks column(s) [...]` | A `ProjectConfig` column is not in the split CSV | Fix the column name in `ProjectConfig` or the data-prep task, then re-run with `--no-cache` |
 | `ModuleNotFoundError: No module named 'examples'` (or your package) | `PYTHONPATH` does not include the project root | Run from the root, or prefix the command with `PYTHONPATH=.` |
 | The run finishes instantly / *task already DONE* | The output directory exists from a previous run | Use `--no-cache`, change a parameter (e.g. `--observation`), or delete the directory. See [Outputs & caching](../concepts/outputs.md#caching-and-no-cache) |
 | `KeyError` in index_mapping | An `INDEXABLE` column is missing from the DataFrame | Make the `ProjectConfig` column names match the CSV |

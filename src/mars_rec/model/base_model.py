@@ -13,7 +13,8 @@ class LogisticRegression(RecommenderModule):
     """Two-embedding logistic regression baseline.
 
     Embeds user and item ids into ``n_factors`` dimensions, concatenates,
-    runs through a single ``nn.Linear`` head with sigmoid output. Useful
+    runs through a single ``nn.Linear`` head with sigmoid output: one
+    probability per row, ``[batch_size]`` (train with ``bce`` or ``mse``). Useful
     as a sanity-check baseline against which fancier architectures can
     be compared.
 
@@ -48,7 +49,7 @@ class LogisticRegression(RecommenderModule):
             module.bias.data.fill_(0.1)
 
     def forward(self, user_ids, item_ids, context_representation=None):
-        """Concatenate user/item embeddings and return a single sigmoid score."""
+        """Concatenate user/item embeddings and return one sigmoid score per row, ``[batch_size]``."""
         x: torch.Tensor = context_representation
 
         # General embeddings
@@ -57,4 +58,6 @@ class LogisticRegression(RecommenderModule):
 
         x = torch.cat((user_emb, item_emb), dim=1)
 
-        return torch.sigmoid(self.linear(x))
+        # [batch, 1] -> [batch]: a [batch, 1] output broadcasts against the
+        # [batch] target into a [batch, batch] MSE loss.
+        return torch.sigmoid(self.linear(x)).squeeze(-1)
