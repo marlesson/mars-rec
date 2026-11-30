@@ -528,7 +528,12 @@ def _group_seeds(df):
 @click.option("--batch-size", default=128, type=int, help="Batch size for inference.")
 @click.option("--top-k", default=10, type=int, help="Number of top items per user.")
 @click.option("--device", default="cpu", help="Device for inference (cpu, cuda, cuda:0, ...).")
-def predict(model_dir, task_id, data, output, batch_size, top_k, device):
+@click.option(
+    "--legacy-top10s/--no-legacy-top10s",
+    default=True,
+    help="Also write the item lists under the deprecated `top10s` key (removed in 0.3.0). Read `top_k` instead.",
+)
+def predict(model_dir, task_id, data, output, batch_size, top_k, device, legacy_top10s):
     """Run inference on a trained model and produce top-k predictions."""
     import sys
 
@@ -556,6 +561,7 @@ def predict(model_dir, task_id, data, output, batch_size, top_k, device):
         batch_size=batch_size,
         k=top_k,
         device=device,
+        legacy_top10s=legacy_top10s,
     )
 
 

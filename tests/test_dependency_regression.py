@@ -85,7 +85,7 @@ class TestLegacyArtifacts:
         )
 
         assert result["user"] == SCORING_INPUT["user_id"]
-        assert len(result["top10s"]) == len(SCORING_INPUT["user_id"])
+        assert len(result["top_k"]) == len(SCORING_INPUT["user_id"])
         assert json.loads((tmp_path / "result.json").read_text())["user"] == result["user"]
 
     def test_legacy_index_mapping_keeps_reserved_slots(self):

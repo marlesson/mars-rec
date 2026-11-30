@@ -295,7 +295,7 @@ hand-computed test in `tests/test_evaluation.py`, and list them in `ranking_metr
 
 ### Modifying the inference / evaluate pipeline
 
-- `inference.py::run_inference` is the source of truth for batch top-k prediction. It loads `params.json` + `weights.ckpt` + `index_mapping.pkl`, preprocesses the input the same way training does, and writes `{top10s, user, time}` to JSON.
+- `inference.py::run_inference` is the source of truth for batch top-k prediction. It loads `params.json` + `weights.ckpt` + `index_mapping.pkl`, preprocesses the input the same way training does, and writes `{top_k, k, user, time}` to JSON, plus the deprecated `top10s` copy of `top_k` unless `--no-legacy-top10s` / `legacy_top10s=False` (to be removed in 0.3.0).
 - `simulation/training.py::run_evaluate` re-builds a `SupervisedModelTraining` instance from `params.json`, points it to the existing task dir (`task._source_task_dir`), and runs the same `evaluate()` method as the original training. Two flows: original splits (`data_path=None`) or external dataset.
 - `evaluation.py` is the single implementation of the offline ranking protocol and metrics (see `docs/concepts/evaluation.md`). Training, `simulation.training.run_evaluate` and `inference.run_evaluate` all call it; never re-implement NDCG / recall / etc. elsewhere.
 - `run_evaluate` writes `eval/<name>/{metrics.json,predictions.csv,plots/}` and refreshes `metadata.json` (what `list` / `results` read for ranking + ROC-AUC metrics) only for the canonical `eval/test` evaluation, so external-data evaluations never overwrite the training-time numbers.

@@ -347,6 +347,7 @@ def run_inference(
     batch_size: int = 128,
     k: int = 10,
     device: str = "cpu",
+    legacy_top10s: bool = True,
 ) -> dict:
     """End-to-end inference pipeline.
 
@@ -355,7 +356,18 @@ def run_inference(
     3. Preprocess with the same transforms used during training.
     4. Run batch forward pass and extract top-k items.
     5. Reverse-map indices to original item IDs.
-    6. Write ``result.json`` with ``{top10s, user, time}``.
+    6. Write ``result.json`` with ``{top_k, k, user, time}``.
+
+    Args:
+        task_dir: Task directory of the trained run.
+        data_path: Input rows (``.parquet`` or ``.csv``).
+        output_path: JSON file to write.
+        batch_size: Rows per forward pass.
+        k: Items per user.
+        device: Torch device.
+        legacy_top10s: Also write the list under the deprecated ``top10s`` key
+            (the name predates ``k``). It doubles the list in the file and will
+            be removed in 0.3.0; read ``top_k`` instead.
 
     Returns:
         The result dict that was written.
@@ -413,7 +425,7 @@ def run_inference(
     # --- 5. Reverse map ---
     logger.info("Mapping indices to item IDs ...")
 
-    top10s: List[List[Any]] = []
+    top_k: List[List[Any]] = []
     for row_indices in top_k_indices:
         items = []
         for idx in row_indices:
@@ -427,16 +439,23 @@ def run_inference(
             except (ValueError, TypeError):
                 pass
             items.append(raw_id)
-        top10s.append(items)
+        top_k.append(items)
 
     elapsed = time.time() - t0
 
     # --- 6. Write result ---
     result = {
-        "top10s": top10s,
+        "top_k": top_k,
+        "k": k,
         "user": original_user_ids,
         "time": round(elapsed, 4),
     }
+    if legacy_top10s:
+        result["top10s"] = top_k
+        logger.warning(
+            "result.json also holds the deprecated 'top10s' key (removed in 0.3.0): read 'top_k'. "
+            "Pass --no-legacy-top10s to drop it now."
+        )
 
     with open(output_path, "w") as f:
         json.dump(result, f, indent=2, default=str)
@@ -447,7 +466,7 @@ def run_inference(
     logger.info(
         "  top-%d per user: %d items",
         k,
-        len(result["top10s"][0]) if result["top10s"] else 0,
+        len(top_k[0]) if top_k else 0,
     )
     logger.info("  elapsed:         %.2fs", elapsed)
 
