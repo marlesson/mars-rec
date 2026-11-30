@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from mars_rec.inference import load_trained_model
-from mars_rec.simulation.training import _ID_NEUTRAL_AT_DEFAULT
+from mars_rec.simulation.training import SupervisedModelTraining
 from mars_rec.utils.files import get_weights_path
 from tests._fixtures.regression import build_training_task
 
@@ -43,7 +43,7 @@ class TestTaskIdStability:
 
     def test_params_json_still_records_every_parameter(self):
         recorded = build_training_task().to_str_params()
-        assert all(name in recorded for name in _ID_NEUTRAL_AT_DEFAULT)
+        assert all(name in recorded for name in SupervisedModelTraining._ID_NEUTRAL_AT_DEFAULT)
 
 
 @pytest.fixture
@@ -93,3 +93,34 @@ def test_torch_compile_trains_and_the_checkpoint_loads_uncompiled(env, monkeypat
     assert not any("_orig_mod" in key for key in state)
     model, *_ = load_trained_model(task.task_dir)
     assert isinstance(model, torch.nn.Module)
+
+
+def test_subclass_can_make_its_own_parameter_id_neutral():
+    import luigi
+
+    class ProjectTraining(SupervisedModelTraining):
+        _ID_NEUTRAL_AT_DEFAULT = SupervisedModelTraining._ID_NEUTRAL_AT_DEFAULT + ("my_flag",)
+        my_flag = luigi.BoolParameter(default=False)
+
+    from tests._fixtures.regression import TRAINING_PARAMS
+
+    plain = ProjectTraining(**TRAINING_PARAMS)
+    flagged = ProjectTraining(**TRAINING_PARAMS, my_flag=True)
+    assert "my_flag" not in plain.to_str_params(only_significant=True)
+    assert flagged.task_id != plain.task_id
+
+
+def test_invalid_accumulation_fails_when_the_task_is_built():
+    with pytest.raises(ValueError, match="accumulate_grad_batches must be >= 1, got 0"):
+        build_training_task(accumulate_grad_batches=0)
+
+
+def test_compiled_model_stays_picklable(env):
+    """DNS samplers ship the live model to DataLoader workers (pickled under ``spawn``)."""
+    import pickle
+
+    task = build_training_task(torch_compile=True, torch_compile_params={"backend": "eager"})
+    task.requires().run()
+    module = task._compile_for_training(task.create_module())
+    clone = pickle.loads(pickle.dumps(module))
+    assert set(clone.state_dict()) == set(module.state_dict())
