@@ -155,6 +155,7 @@ nav:
       - API:
           - mars_rec.meta_config: reference/api/meta_config.md
           - mars_rec.simulation.training: reference/api/training.md
+          - mars_rec.run_config: reference/api/run_config.md
           - mars_rec.inference: reference/api/inference.md
           - mars_rec.evaluation: reference/api/evaluation.md
           - mars_rec.filtering: reference/api/filtering.md

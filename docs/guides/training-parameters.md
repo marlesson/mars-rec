@@ -14,6 +14,44 @@ mars-rec run supervised \
   --learning-rate 0.0005
 ```
 
+## Run files
+
+Instead of flags, you can keep the parameters of an experiment in a run file (`.toml`, `.yaml`/`.yml`
+or `.json`) and version it with your project. Use the parameter names as keys. Write them in
+`snake_case` or `kebab-case`. Tables and mappings are dict parameters and arrays are list parameters:
+
+```toml
+# run.toml
+project = "examples.movielens.config.movielens"
+recommender_module_class = "examples.movielens.model.MovieLensNCF"
+learning_rate = 0.0005
+metrics = ["loss", "binary_accuracy"]
+ranking_metrics = true
+
+[recommender_extra_params]
+n_factors = 32
+```
+
+```bash
+mars-rec run supervised --config run.toml
+mars-rec run supervised --config run.toml --learning-rate 0.001   # flags override the file
+```
+
+In Python, [`load_run_config`][mars_rec.run_config.load_run_config] returns the same parameters:
+
+```python
+from mars_rec.run_config import load_run_config
+from mars_rec.simulation.training import SupervisedModelTraining
+
+task = SupervisedModelTraining(**load_run_config("run.toml"))
+```
+
+The file is checked before anything runs. An unknown key fails with a suggestion
+(`'learnig_rate' (did you mean 'learning_rate'?)`), and so does a value the parameter cannot parse.
+Otherwise a typo would be ignored and the run would use the default. A run started from a file gets the
+same `task_id` and `params.json` as the same run given as flags. YAML files need PyYAML. TOML and JSON
+need nothing extra. `examples/synthetic/run.toml` is a complete example.
+
 !!! info "Parameters define the task id"
     The run's `task_id` is a hash of these values. Changing any of them, `observation` included,
     produces a new run directory. See [Outputs & caching](../concepts/outputs.md).

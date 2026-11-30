@@ -7,6 +7,7 @@
 |---|---|
 | [`mars_rec.meta_config`](api/meta_config.md) | `ProjectConfig`, `Column`, `IOType`, `RecommenderType` |
 | [`mars_rec.simulation.training`](api/training.md) | `SupervisedModelTraining`, `run_evaluate`, the loss / optimizer registries |
+| [`mars_rec.run_config`](api/run_config.md) | `load_run_config`: training parameters from TOML / YAML / JSON run files |
 | [`mars_rec.inference`](api/inference.md) | `run_inference`: standalone batch top-k prediction |
 | [`mars_rec.filtering`](api/filtering.md) | `CandidateProvider` / `CandidateFilter`: inference-time candidate pools |
 | [`mars_rec.visualization`](api/visualization.md) | Architecture diagrams (SVG) and text summaries |
