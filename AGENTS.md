@@ -75,6 +75,7 @@ src/mars_rec/          # Framework source code (the only installable package)
     reflection.py           # load_attr — dynamic module import by string
     utils.py                # General utilities (parallel literal_eval, reduce memory)
     download.py             # download_file — stdlib HTTP download (certifi CA bundle, atomic rename)
+    serialization.py        # Safe loading of weights.ckpt / index_mapping.pkl (no code execution)
     plot.py                 # Training history plots
 
 examples/                   # Reference recsys projects (public datasets auto-download; synthetic is offline)
@@ -371,6 +372,7 @@ Read by the code:
 | `PYTHONPATH` | — | Must include the project root so `examples.*` (or your own project package) resolves |
 | `PYTHONHASHSEED` | set at runtime to `seed` | Reproducibility (`training.py::seed_everything`) |
 | `MARS_REC_PARALLEL_MIN_ROWS` | `2000000` | Row count from which array-column parsing / remapping uses a `multiprocessing.Pool` (`utils/utils.py::use_parallel`). Below it the work runs in-process, which is faster than spawning workers. `0` always uses the pool, a negative value never does |
+| `MARS_REC_TRUST_ARTIFACTS` | unset | `1` allows `weights.ckpt` / `index_mapping.pkl` files that need full unpickling. By default they load with `torch.load(weights_only=True)` and an allow-list unpickler, which refuse anything that could run code (`utils/serialization.py`). Set it only for files you produced yourself |
 
 Read by the build / deploy tooling (`Makefile`, auto-loaded from `.env`):
 

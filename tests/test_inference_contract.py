@@ -147,6 +147,45 @@ class TestLoadTrainedModel:
             torch.tensor([0.7]),
         )
 
+    def test_ignores_loss_buffers_and_inner_module_names(self, tmp_path):
+        """``loss_fn.pos_weight`` (``--loss-function-params '{"pos_weight": …}'``)
+        is a top-level LightningModule buffer, not a recommender weight. The old
+        ``k.replace("module.", "")`` kept it and ``load_state_dict`` failed."""
+        idx = {
+            "user_id": defaultdict(int, {"u1": 3, "u2": 4}),
+            "item_id": defaultdict(int, {"i1": 3, "i2": 4, "i3": 5}),
+        }
+        model = LogisticRegression(inference_test_config, idx, n_factors=4)
+        _write_task_artifacts(tmp_path, model)
+        ckpt = tmp_path / "weights_epoch=00.ckpt"
+        checkpoint = torch.load(ckpt, weights_only=True)
+        checkpoint["state_dict"]["loss_fn.pos_weight"] = torch.tensor([3.0])
+        torch.save(checkpoint, ckpt)
+
+        loaded_model, *_ = load_trained_model(str(tmp_path))
+        assert set(loaded_model.state_dict()) == set(model.state_dict())
+
+    def test_refuses_index_mapping_that_runs_code(self, tmp_path, monkeypatch):
+        from mars_rec.utils.serialization import TRUST_ARTIFACTS_ENV, UnsafeArtifactError
+
+        monkeypatch.delenv(TRUST_ARTIFACTS_ENV, raising=False)
+        idx = {
+            "user_id": defaultdict(int, {"u1": 3}),
+            "item_id": defaultdict(int, {"i1": 3}),
+        }
+        model = LogisticRegression(inference_test_config, idx, n_factors=4)
+        _write_task_artifacts(tmp_path, model)
+
+        class _Payload:
+            def __reduce__(self):
+                return (print, ("pwned",))
+
+        with open(tmp_path / "index_mapping.pkl", "wb") as f:
+            pickle.dump({"user_id": _Payload()}, f)
+
+        with pytest.raises(UnsafeArtifactError, match="builtins.print"):
+            load_trained_model(str(tmp_path))
+
     def test_raises_when_no_checkpoint_present(self, tmp_path):
         idx = {
             "user_id": defaultdict(int, {"u1": 3}),

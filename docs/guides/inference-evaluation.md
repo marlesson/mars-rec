@@ -61,6 +61,20 @@ mars-rec predict \
   unknown / `NaN` / pad logits are masked before the top-k is taken, so every user gets `k` real items
   (when the catalogue has at least `k` items).
 
+## Loading artifacts safely
+
+`model/weights.ckpt` and `model/index_mapping.pkl` are pickle files, and unpickling an arbitrary file
+can run arbitrary code. `predict`, `evaluate`, `visualize` and training (when it reuses an index mapping)
+therefore load them with [`mars_rec.utils.serialization`][mars_rec.utils.serialization]:
+
+- the checkpoint with `torch.load(weights_only=True)`, which rebuilds only tensors and plain containers;
+- the index mapping with an unpickler that accepts only builtin scalars and containers, `defaultdict`,
+  `OrderedDict` and numpy scalars and arrays.
+
+A file that needs any other type is refused with `UnsafeArtifactError`. Runs trained by MARS-Rec load
+without changes. If you trust a file that is refused, for example one written by custom code, set
+`MARS_REC_TRUST_ARTIFACTS=1` to load it with full unpickling. A warning is logged when you do.
+
 ## Re-evaluation: `mars-rec evaluate`
 
 [`run_evaluate`][mars_rec.simulation.training.run_evaluate] rebuilds the training task from

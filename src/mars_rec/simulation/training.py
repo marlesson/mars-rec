@@ -169,6 +169,7 @@ from mars_rec.utils.plot import (
 )
 from mars_rec.utils.logging import banner, setup_logging
 from mars_rec.utils.reflection import load_attr
+from mars_rec.utils.serialization import load_checkpoint_state_dict, load_index_mapping
 
 setup_logging()
 logger = logging.getLogger(__name__)
@@ -501,8 +502,7 @@ class _BaseModelTraining(luigi.Task, metaclass=abc.ABCMeta):
             logger.info("Building index_mapping (path=%s)", self.index_mapping_path)
 
             if os.path.exists(self.index_mapping_path):
-                with open(self.index_mapping_path, "rb") as f:
-                    self._index_mapping = pickle.load(f)
+                self._index_mapping = load_index_mapping(self.index_mapping_path)
                 logger.info(
                     "  reusing %d existing column mappings",
                     len(self._index_mapping),
@@ -1363,15 +1363,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         # Find Lightning checkpoint
         ckpt_path = self._find_best_checkpoint()
         if ckpt_path and os.path.exists(ckpt_path):
-            checkpoint = torch.load(ckpt_path, map_location=self.torch_device, weights_only=False)
-            # Lightning saves with 'module.' prefix from RecommenderLightningModule.
-            # Filter to keep only the recommender's tensors — discards top-level
-            # buffers like `loss_fn.pos_weight` (registered when BCEWithLogitsLoss
-            # gets a pos_weight tensor) that don't belong to the recommender.
-            state_dict = {
-                k[len("module.") :]: v for k, v in checkpoint["state_dict"].items() if k.startswith("module.")
-            }
-            module.load_state_dict(state_dict)
+            module.load_state_dict(load_checkpoint_state_dict(ckpt_path, map_location=self.torch_device))
         else:
             raise FileNotFoundError(f"No checkpoint found in {self.source_task_dir}")
 
