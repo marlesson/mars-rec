@@ -14,11 +14,11 @@ Every training run writes to `$OUTPUT_PATH/models/SupervisedModelTraining/result
 │   ├── weights.ckpt                 # PyTorch Lightning checkpoint (best epoch)
 │   ├── last.ckpt                    # Latest epoch, only while a --resume run is unfinished
 │   ├── index_mapping.pkl            # Categorical → index mapping
-│   ├── architecture.svg             # Model architecture diagram (traced shapes)
+│   ├── architecture.svg             # Model architecture diagram (shapes traced on 2 training rows)
 │   └── summary.txt                  # Layer / parameter summary
 ├── training/                        # How the model was trained
 │   ├── history.csv                  # Per-epoch metrics
-│   ├── plot_history.jpg             # Training curves
+│   ├── plot_history.jpg             # Training curves; the dashed line is the epoch the checkpoint kept
 │   ├── lightning_logs/metrics.csv   # Raw per-step metrics
 │   └── samples/
 │       ├── sample_train.csv         # 100 training rows (after indexing)
@@ -26,15 +26,43 @@ Every training run writes to `$OUTPUT_PATH/models/SupervisedModelTraining/result
 │       └── sample_train_scores.csv  # Model logits for those rows
 └── eval/                            # One sub-directory per evaluation
     ├── test/                        # Post-training evaluation on the original test split
-    │   ├── metrics.json             # Point-wise, ranking (+ baseline, protocol) and ROC-AUC metrics
+    │   ├── metrics.json             # Point-wise, ranking (+ baseline, protocol), ROC-AUC metrics, classification_threshold
     │   ├── predictions.csv          # Top-k items per ranking query (ranking_metrics=True)
     │   └── plots/
     │       ├── scores.png           # Score distribution of the ranked candidates (ranking_metrics=True)
+    │       ├── ranking_metrics.png  # Model vs popularity for every <metric>@k (ranking_metrics=True)
     │       ├── confusion_matrix.png # Binary targets only
     │       ├── roc_curve.png        # Binary targets only
     │       └── precision_recall_curve.png
     └── <name>/                      # `mars-rec evaluate --data <file> [--name <name>]`, same layout
 ```
+
+## Plots
+
+Every figure shares one layout and palette (`mars_rec.utils.style`, also used by
+`architecture.svg`): a header with the model, the chart and a gray line with the run id and its
+main parameters; blue for train and for the model, red for validation, gray for every reference
+(a baseline, a random classifier, a mean).
+
+- **`plot_history.jpg`**: one panel per training metric with its validation curve. A
+  `monitor_metric` that only exists on validation (`val_ndcg@10`) gets its own panel, first. The
+  dashed line in every panel, and the ring on the monitored curve, mark the epoch the checkpoint
+  kept (best `monitor_metric` for `monitor_mode`), the same epoch as `metadata.json`
+  `history.best_epoch`.
+- **`ranking_metrics.png`**: grouped bars, model next to the popularity baseline, one panel per
+  metric family and one pair of bars per `k`. Accuracy panels label the relative difference to
+  the baseline. A family equal to an earlier one at every `k` (`recall` and `hit_rate` with one
+  relevant item per query, `map` and `mrr`) is drawn once.
+- **`scores.png`**: the raw `recommendation_score` of the ranked candidates. The x-axis says what
+  it is: a logit for `bce_logits`, `bpr`, `ce`, ..., a probability for `bce`.
+- **`confusion_matrix.png`, `roc_curve.png`, `precision_recall_curve.png`**: one operating
+  threshold for all three, chosen on the **validation** split (maximum of TPR - FPR, which does
+  not depend on the class balance) and saved in `metrics.json` as
+  `classification_threshold: {"threshold": ..., "source": "validation"}`. The figures never pick
+  their operating point on the test data they show. When the validation split cannot be scored,
+  the threshold is `0.5` with `source: "default"`. The confusion matrix also shows the positive
+  rate of the test rows next to the validation one: a model trained with many sampled negatives
+  gives low probabilities, so `0.5` would predict almost every row negative.
 
 `mars-rec list` and `mars-rec results` read `params.json`, `training/history.csv` and
 `metadata.json`. `metadata.json` summarises the canonical `eval/test` evaluation only: evaluating

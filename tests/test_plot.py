@@ -75,3 +75,143 @@ def test_importing_plot_does_not_change_global_matplotlib_style():
     importlib.reload(plot)
     plot.plot_scores(Y_SCORES)
     assert dict(matplotlib.rcParams) == before
+
+
+# ---------------------------------------------------------------------------
+# Shared layout, epoch selection, ranking metrics, operating point
+# ---------------------------------------------------------------------------
+
+
+def _all_texts(fig):
+    """Every text drawn on ``fig``, including its header sub-figure."""
+    return [t.get_text() for t in fig.findobj(matplotlib.text.Text)]
+
+
+RANKING_HISTORY = pd.DataFrame(
+    {
+        "epoch": [0, 1, 2, 3],
+        "loss": [0.30, 0.25, 0.22, 0.20],
+        "val_loss": [0.28, 0.29, 0.30, 0.31],  # best at epoch 0 ...
+        "val_ndcg@10": [0.30, 0.35, 0.40, 0.38],  # ... but the checkpoint is epoch 2
+        "val_ndcg@5": [0.2, 0.25, 0.3, 0.29],
+    }
+)
+
+
+@pytest.mark.parametrize(
+    "metric,mode,expected",
+    [("val_loss", "min", 0), ("val_ndcg@10", "max", 2), ("missing", "min", None)],
+)
+def test_selected_epoch_row_follows_the_monitor(metric, mode, expected):
+    assert plot.selected_epoch_row(RANKING_HISTORY, metric, mode) == expected
+
+
+def test_plot_history_draws_a_validation_only_monitor_first_and_marks_the_kept_epoch():
+    fig = plot.plot_history(RANKING_HISTORY, **INFO, monitor_metric="val_ndcg@10", monitor_mode="max")
+    titles = [ax.get_title(loc="left") for ax in fig.axes]
+    # The monitored metric has no train counterpart: it gets its own panel, first.
+    assert titles == ["NDCG@10  ·  monitored", "Loss"]
+    # Every panel marks epoch 2 (the max of val_ndcg@10), not epoch 0 (the min of val_loss).
+    for ax in fig.axes:
+        vlines = [line for line in ax.get_lines() if line.get_linestyle() == "--"]
+        assert [list(line.get_xdata()) for line in vlines] == [[2, 2]]
+    texts = _all_texts(fig)
+    assert any("Checkpoint: epoch 2, the max of val_ndcg@10" in t for t in texts)
+    matplotlib.pyplot.close(fig)
+
+
+def test_plot_history_defaults_to_val_loss_and_uses_integer_epochs():
+    fig = plot.plot_history(RANKING_HISTORY[["epoch", "loss", "val_loss"]], **INFO)
+    (ax,) = fig.axes
+    assert ax.get_title(loc="left") == "Loss  ·  monitored"
+    assert all(float(t).is_integer() for t in ax.get_xticks())
+    assert any("Checkpoint: epoch 0, the min of val_loss" in t for t in _all_texts(fig))
+    matplotlib.pyplot.close(fig)
+
+
+def test_header_leaves_out_empty_parameters():
+    fig = plot.plot_scores(
+        Y_SCORES, model_name="M", task_id="T____1____abc", extra_info={"lr": 0.1, "lr_scheduler": ""}
+    )
+    texts = _all_texts(fig)
+    assert "M  ·  Score distribution" in texts
+    assert "abc  ·  lr 0.1" in texts
+    assert not any("lr_scheduler" in t for t in texts)
+    matplotlib.pyplot.close(fig)
+
+
+def test_plot_scores_names_the_score_axis():
+    fig = plot.plot_scores(Y_SCORES, score_label="Model score (logit)")
+    assert fig.axes[0].get_xlabel() == "Model score (logit)"
+    matplotlib.pyplot.close(fig)
+
+
+@pytest.mark.parametrize(
+    "metric,expected",
+    [("val_ndcg@10", "NDCG@10"), ("binary_accuracy", "Binary accuracy"), ("hit_rate", "Hit rate"), ("loss", "Loss")],
+)
+def test_display_name(metric, expected):
+    assert plot._display_name(metric) == expected
+
+
+RANKING = {
+    "ndcg@5": 0.30,
+    "ndcg@10": 0.40,
+    "hit_rate@5": 0.5,
+    "hit_rate@10": 0.7,
+    "recall@5": 0.5,  # equal to hit_rate (one relevant item per query): drawn once
+    "recall@10": 0.7,
+    "coverage@5": 0.2,
+    "coverage@10": 0.3,
+}
+BASELINE = {k: v * 0.5 for k, v in RANKING.items()}
+
+
+def test_plot_ranking_metrics_one_panel_per_family_with_baseline(tmp_path):
+    fig = plot.plot_ranking_metrics(RANKING, BASELINE, **INFO)
+    assert [ax.get_title(loc="left") for ax in fig.axes] == ["NDCG", "Hit rate", "Coverage"]
+    ndcg = fig.axes[0]
+    assert [t.get_text() for t in ndcg.get_xticklabels()] == ["@5", "@10"]
+    assert len(ndcg.patches) == 4  # model + baseline bar per k
+    # Accuracy panels label the relative difference to the baseline; beyond-accuracy ones do not.
+    assert [t.get_text() for t in ndcg.texts] == ["+100%", "+100%"]
+    assert not [t for t in fig.axes[2].texts if "%" in t.get_text()]
+    assert {"Model", "Popularity"} <= set(_all_texts(fig))
+    _save(fig, tmp_path, "ranking.png")
+
+
+def test_plot_ranking_metrics_without_baseline_or_metrics():
+    fig = plot.plot_ranking_metrics({"ndcg@10": 0.4})
+    assert len(fig.axes[0].patches) == 1
+    matplotlib.pyplot.close(fig)
+    assert plot.plot_ranking_metrics({"roc_auc": 0.7}) is None
+
+
+def test_roc_and_pr_mark_the_given_threshold_not_one_picked_on_the_data():
+    y_true = np.array([0, 0, 1, 1])
+    y_scores = np.array([0.1, 0.6, 0.4, 0.9])
+    fig = plot.plot_roc_curve(y_true, y_scores, threshold=0.5, threshold_source="validation")
+    ring = [line for line in fig.axes[0].get_lines() if line.get_marker() == "o"]
+    # p >= 0.5: one of two positives (TPR 0.5), one of two negatives (FPR 0.5).
+    assert [(float(r.get_xdata()[0]), float(r.get_ydata()[0])) for r in ring] == [(0.5, 0.5)]
+    assert any("p ≥ 0.5 (validation)" in t for t in _all_texts(fig))
+    matplotlib.pyplot.close(fig)
+
+    fig = plot.plot_precision_recall_curve(y_true, y_scores, threshold=0.5, threshold_source="validation")
+    ring = [line for line in fig.axes[0].get_lines() if line.get_marker() == "o"]
+    assert [(float(r.get_xdata()[0]), float(r.get_ydata()[0])) for r in ring] == [(0.5, 0.5)]
+    matplotlib.pyplot.close(fig)
+
+    fig = plot.plot_roc_curve(y_true, y_scores)
+    assert not [line for line in fig.axes[0].get_lines() if line.get_marker() == "o"]
+    matplotlib.pyplot.close(fig)
+
+
+def test_confusion_matrix_reports_threshold_source_and_positive_rates():
+    fig = plot.plot_confusion_matrix(
+        Y_TRUE, Y_SCORES, threshold=0.3, threshold_source="validation", reference_positive_rate=0.06
+    )
+    box = next(t for t in _all_texts(fig) if t.startswith("Threshold"))
+    assert "p ≥ 0.3 (validation)" in box
+    assert "6.0% on validation" in box
+    matplotlib.pyplot.close(fig)

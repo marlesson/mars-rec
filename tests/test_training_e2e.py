@@ -145,6 +145,7 @@ class TestTrainingArtifacts:
             "eval/test/metrics.json",
             "eval/test/predictions.csv",
             "eval/test/plots/scores.png",
+            "eval/test/plots/ranking_metrics.png",
         ):
             assert (trained_run.task_dir / name).exists(), f"missing artifact: {name}"
 
@@ -152,6 +153,14 @@ class TestTrainingArtifacts:
         # otherwise the forward-pass trace silently failed.
         svg_content = (trained_run.task_dir / "model" / "architecture.svg").read_text()
         assert "[B" in svg_content, "no tensor shape annotations in architecture.svg"
+
+    def test_classification_plots_share_a_threshold_chosen_on_validation(self, trained_run):
+        """Confusion matrix / ROC / PR use one operating threshold, picked on validation, saved in metrics.json."""
+        assert (trained_run.task_dir / "eval/test/plots/confusion_matrix.png").exists()
+        metrics = json.loads((trained_run.task_dir / "eval/test/metrics.json").read_text())
+        threshold = metrics["classification_threshold"]
+        assert threshold["source"] == "validation"
+        assert 0.0 <= threshold["threshold"] <= 1.0
 
     def test_root_holds_only_run_level_files(self, trained_run):
         """Everything except the run identity / summary lives in a sub-directory."""
