@@ -323,6 +323,20 @@ class TestRunEvaluateOriginalSplits:
         # Fields written by training must survive the refresh.
         assert meta["run"]["task_id"] == trained_run.task_id
 
+    def test_re_evaluation_writes_the_same_classification_threshold(self, trained_run):
+        """``mars-rec evaluate`` saves the plot threshold too, and it is the training-time one (seeded)."""
+        from mars_rec.simulation.training import run_evaluate
+
+        path = trained_run.task_dir / "eval" / "test" / "metrics.json"
+        saved = json.loads(path.read_text())
+        trained = saved.pop("classification_threshold")
+        path.write_text(json.dumps(saved))  # metrics.json is merged: drop the key to see it re-written
+
+        results = run_evaluate(str(trained_run.task_dir), eval_split="test")
+
+        assert results["classification_threshold"] == trained
+        assert json.loads(path.read_text())["classification_threshold"] == trained
+
     def test_val_split_only_skips_ranking(self, trained_run):
         from mars_rec.simulation.training import run_evaluate
 

@@ -2412,13 +2412,16 @@ def load_torch_model_training_from_task_id(model_cls: Type[TorchModelTraining], 
 
 
 def _ranking_results(task: "SupervisedModelTraining") -> Dict[str, Any]:
-    """The ranking / ROC-AUC entries a finished ``_save_test_set_predictions`` left on ``task``."""
-    return {
+    """The ranking / ROC-AUC / plot-threshold entries a finished ``_save_test_set_predictions`` left on ``task``."""
+    results = {
         "ranking_metrics": getattr(task, "_ranking_metrics", {}),
         "ranking_baseline": getattr(task, "_ranking_baseline_metrics", {}),
         "ranking_protocol": getattr(task, "_ranking_protocol", {}),
         "roc_auc_metrics": getattr(task, "_roc_auc_metrics", {}),
     }
+    if hasattr(task, "_classification_threshold"):
+        results["classification_threshold"] = task._classification_threshold
+    return results
 
 
 def run_evaluate(
