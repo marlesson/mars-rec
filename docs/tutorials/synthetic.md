@@ -70,6 +70,12 @@ coverage@10     0.8550        0.1250
     --8<-- "examples/synthetic/run_training.py"
     ```
 
+??? example "`examples/synthetic/run.toml`: the same parameters as a run file"
+
+    ```toml
+    --8<-- "examples/synthetic/run.toml"
+    ```
+
 ## Things to notice
 
 - `PrepareSyntheticDataFrame` implements only `requires`, `dataset_dir`, `read_data_frame_path` and `timestamp_property`. That is the minimum a project needs.

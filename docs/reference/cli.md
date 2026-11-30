@@ -4,8 +4,10 @@ The `mars-rec` command is installed with the package (`pip install -e .`). This 
 generated from the Click definitions in `mars_rec/cli.py`.
 
 !!! note "`run supervised` forwards Luigi parameters"
-    Apart from `--no-cache` and `--task-class`, every flag of `mars-rec run supervised` is passed
-    verbatim to the Luigi task. For the list, see [Training parameters](../guides/training-parameters.md).
+    Apart from `--no-cache`, `--task-class` and `--config`, every flag of `mars-rec run supervised` is
+    passed verbatim to the Luigi task. For the list, see [Training parameters](../guides/training-parameters.md).
+    `--config run.toml` reads the parameters from a [run file](../guides/training-parameters.md#run-files).
+    The flags override it.
 
 ::: mkdocs-click
     :module: mars_rec.cli

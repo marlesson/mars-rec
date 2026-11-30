@@ -1,0 +1,32 @@
+# The synthetic example as a run file: the same parameters as run_training.py.
+#
+#   PYTHONPATH=src:. mars-rec run supervised --config examples/synthetic/run.toml
+#   PYTHONPATH=src:. mars-rec run supervised --config examples/synthetic/run.toml --epochs 10
+#
+# Flags given on the command line override this file. Keys are
+# SupervisedModelTraining parameters (see docs/guides/training-parameters.md).
+
+project = "examples.synthetic.config.synthetic"
+recommender_module_class = "examples.synthetic.model.SyntheticMF"
+device = "cpu"
+
+# Split
+dataset_split_method = "time"
+test_split_type = "time"
+test_size = 0.1
+val_size = 0.1
+
+# Training
+epochs = 5
+batch_size = 256
+learning_rate = 0.01
+loss_function = "bce_logits"
+negative_proportion = 0.5
+early_stopping_patience = 2
+metrics = ["loss", "binary_accuracy"]
+
+# Evaluation
+ranking_metrics = true
+
+[recommender_extra_params]
+n_factors = 16

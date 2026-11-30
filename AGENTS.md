@@ -41,6 +41,7 @@ MARS-Rec is a framework for training deep learning models for recommendation sys
 src/mars_rec/          # Framework source code (the only installable package)
   meta_config.py            # ProjectConfig, Column, IOType — central definitions
   cli.py                    # CLI (Click): "run supervised", "run data", "list", "results", "predict", "evaluate", "visualize"
+  run_config.py             # Run files (.toml/.yaml/.json) → validated task params / Luigi config section (`run supervised --config`)
   filtering.py              # CandidateProvider / CandidateFilter — inference-time candidate pools
   inference.py              # Standalone inference + evaluation (run_inference, run_evaluate)
   evaluation.py             # Offline ranking evaluation: queries, full-catalog ranking, metrics, popularity baseline
@@ -233,7 +234,7 @@ The CLI exposes seven commands rooted at `mars-rec`:
 
 | Command | Purpose |
 |---|---|
-| `run supervised [--no-cache]` | Full training pipeline (data prep + train + eval). `--no-cache` calls `task.invalidate_cache()` to force re-execution. |
+| `run supervised [--no-cache] [--config run.toml]` | Full training pipeline (data prep + train + eval). `--no-cache` calls `task.invalidate_cache()` to force re-execution. `--config` reads the parameters from a run file (`run_config.py`): it is validated against the task (unknown keys and bad values fail with the parameter name), written as the task's section of a temporary Luigi config, and command-line flags override it. Same `task_id` as the equivalent flags. |
 | `run data <module> <Task>` | Run an arbitrary Luigi task (e.g. just the data preparation). |
 | `list [--project] [--limit]` | List executed runs (date, project, model, epochs, task_id). |
 | `results [--project] [--metric] [--sort-by] [--params] [--limit]` | Compare metrics across runs; reads `params.json` + `history.csv` + `metadata.json`. |

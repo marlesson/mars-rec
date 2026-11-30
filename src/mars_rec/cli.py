@@ -35,16 +35,19 @@ import mars_rec
 os.environ["LUIGI_CONFIG_PATH"] = os.path.join(os.path.split(mars_rec.__file__)[0], "luigi.cfg")
 
 
-def _run_luigi(luigi_args) -> None:
+def _run_luigi(luigi_args, luigi_config_path=None) -> None:
     """Dispatch ``luigi`` in a subprocess and exit with its return code.
 
     Uses ``sys.executable -m luigi`` (not whatever ``luigi`` is first on
     ``PATH``) so the task runs in the same interpreter/venv as this CLI,
     and *prepends* the cwd to ``PYTHONPATH`` instead of overwriting it so
     user-provided paths (e.g. ``PYTHONPATH=src:.``) keep working. Args are
-    passed as a list, so no shell quoting is involved.
+    passed as a list, so no shell quoting is involved. ``luigi_config_path``
+    replaces ``LUIGI_CONFIG_PATH`` for the subprocess (see ``--config``).
     """
     env = os.environ.copy()
+    if luigi_config_path:
+        env["LUIGI_CONFIG_PATH"] = luigi_config_path
     existing = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = os.pathsep.join([os.getcwd()] + ([existing] if existing else []))
     cmd = [sys.executable, "-m", "luigi", "--module", *luigi_args, "--local-scheduler"]
@@ -53,21 +56,48 @@ def _run_luigi(luigi_args) -> None:
         sys.exit(result.returncode)
 
 
+def _import_task_class(module_path: str, class_name: str):
+    """Import the dispatched Luigi task class, with the cwd on ``sys.path`` like the subprocess."""
+    import importlib
+
+    cwd = os.getcwd()
+    if cwd not in sys.path:
+        sys.path.insert(0, cwd)
+    return getattr(importlib.import_module(module_path), class_name)
+
+
+def _write_run_config(config_path: str, task_cls) -> str:
+    """Validate a run file and write it as a temporary Luigi config; return its path.
+
+    The caller deletes the file. It is also registered with the in-process
+    Luigi configuration so ``--no-cache`` builds the same task.
+    """
+    import tempfile
+
+    import luigi.configuration
+
+    from mars_rec.run_config import RunConfigError, load_run_config, to_luigi_config
+
+    try:
+        config = load_run_config(config_path, task_cls)
+    except RunConfigError as e:
+        raise click.UsageError(str(e)) from e
+    text = to_luigi_config(config, task_cls, base_config_path=os.environ.get("LUIGI_CONFIG_PATH"))
+    fd, path = tempfile.mkstemp(prefix="mars_rec_run_", suffix=".cfg")
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    luigi.configuration.add_config_path(path)
+    click.echo(f"Run config: {config_path} ({len(config)} parameter(s); command-line flags override it)")
+    return path
+
+
 def _invalidate_supervised_cache(
     args: Tuple[str],
     module_path: str = "mars_rec.simulation.training",
     class_name: str = "SupervisedModelTraining",
 ):
     """Build the dispatched training task from CLI args and delete its cached outputs."""
-    import importlib
-    import sys
-
-    cwd = os.getcwd()
-    if cwd not in sys.path:
-        sys.path.insert(0, cwd)
-
-    module = importlib.import_module(module_path)
-    task_cls = getattr(module, class_name)
+    task_cls = _import_task_class(module_path, class_name)
 
     params = {}
     it = iter(args)
@@ -200,23 +230,41 @@ def run():
         "Default is `mars_rec.simulation.training.SupervisedModelTraining`."
     ),
 )
+@click.option(
+    "--config",
+    "config_path",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False),
+    help=(
+        "Run file (.toml, .yaml/.yml or .json) holding the task parameters. Flags given on the "
+        "command line override it. See mars_rec.run_config."
+    ),
+)
 @click.argument("args", nargs=-1, type=click.UNPROCESSED)
-def supervised(no_cache: bool, task_class: str, args: Tuple[str]):
+def supervised(no_cache: bool, task_class: str, config_path: str, args: Tuple[str]):
     """Run a supervised training task (default ``SupervisedModelTraining``).
 
     Dispatches the configured task through Luigi with ``--local-scheduler``.
     Extra positional arguments are forwarded verbatim as Luigi parameters
     (e.g. ``--project examples.movielens.config.movielens
-    --recommender-module-class ... --epochs 5``).
+    --recommender-module-class ... --epochs 5``). With ``--config run.toml``
+    the parameters come from the run file, and the flags override it.
     """
     if "." not in task_class:
         raise click.BadParameter(
             f"--task-class must be a fully-qualified Python path (`module.submodule.ClassName`), got {task_class!r}"
         )
     module_path, class_name = task_class.rsplit(".", 1)
-    if no_cache:
-        _invalidate_supervised_cache(args, module_path=module_path, class_name=class_name)
-    _run_luigi([module_path, class_name, *args])
+    luigi_config_path = None
+    if config_path:
+        luigi_config_path = _write_run_config(config_path, _import_task_class(module_path, class_name))
+    try:
+        if no_cache:
+            _invalidate_supervised_cache(args, module_path=module_path, class_name=class_name)
+        _run_luigi([module_path, class_name, *args], luigi_config_path=luigi_config_path)
+    finally:
+        if luigi_config_path:
+            os.remove(luigi_config_path)
 
 
 @run.command(
