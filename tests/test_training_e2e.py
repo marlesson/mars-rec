@@ -429,7 +429,7 @@ class TestInferenceOnTrainedRun:
 
         test_df = pd.read_csv(trained_run.test_csv)
         assert result["user"] == test_df["user_id"].tolist()
-        assert len(result["top10s"]) == len(test_df)
+        assert len(result["top_k"]) == len(test_df)
         with open(out) as f:
             assert json.load(f)["user"] == result["user"]
 
@@ -518,7 +518,25 @@ class TestCliOnTrainedRun:
         )
         with open(out) as f:
             payload = json.load(f)
-        assert set(payload) == {"top10s", "user", "time"}
+        assert set(payload) == {"top_k", "k", "user", "time", "top10s"}
+        assert payload["k"] == 3 and payload["top10s"] == payload["top_k"]
+
+    def test_predict_without_legacy_key(self, trained_run, tmp_path):
+        out = tmp_path / "result.json"
+        self._invoke(
+            "predict",
+            "--model-dir",
+            str(trained_run.task_dir),
+            "--data",
+            str(trained_run.test_csv),
+            "--output",
+            str(out),
+            "--top-k",
+            "3",
+            "--no-legacy-top10s",
+        )
+        with open(out) as f:
+            assert set(json.load(f)) == {"top_k", "k", "user", "time"}
 
     def test_visualize_svg_to_custom_path(self, trained_run, tmp_path):
         out = tmp_path / "arch.svg"

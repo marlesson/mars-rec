@@ -114,13 +114,29 @@ class TestRunInferenceOrchestrator:
         )
 
         # The function returns the dict it writes.
-        assert set(result.keys()) == {"top10s", "user", "time"}
+        assert set(result.keys()) == {"top_k", "k", "user", "time", "top10s"}
+        assert result["k"] == 5
         assert result["user"] == ["u1", "u2", "u3"]
-        assert len(result["top10s"]) == 3
+        assert len(result["top_k"]) == 3
+        # Deprecated alias: the same lists, whatever k is.
+        assert result["top10s"] == result["top_k"]
         # File on disk matches.
         with open(output_path) as f:
             disk = json.load(f)
         assert disk["user"] == result["user"]
+        assert disk["top_k"] == disk["top10s"]
+
+        no_legacy = run_inference(
+            task_dir=str(task_dir),
+            data_path=str(data_path),
+            output_path=str(tmp_path / "result2.json"),
+            batch_size=2,
+            k=5,
+            device="cpu",
+            legacy_top10s=False,
+        )
+        assert set(no_legacy) == {"top_k", "k", "user", "time"}
+        assert no_legacy["top_k"] == result["top_k"]
 
     def test_reads_csv_when_data_path_is_csv(self, tmp_path):
         """The orchestrator dispatches on file extension — .parquet vs other."""

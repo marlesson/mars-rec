@@ -121,7 +121,7 @@ class TestRunInferenceCE:
     def test_top1_is_ground_truth(self, ce_task_dir, eval_csv, tmp_path):
         result = run_inference(str(ce_task_dir), str(eval_csv), str(tmp_path / "r.json"), k=1)
         assert result["user"] == list(TRUTH)
-        assert result["top10s"] == [[TRUTH[u]] for u in TRUTH]
+        assert result["top_k"] == [[TRUTH[u]] for u in TRUTH]
 
     def test_returns_k_real_items_per_user(self, ce_task_dir, eval_csv, tmp_path):
         """Regression: reserved slots (OOV/NaN/PAD) used to win top-k
@@ -129,14 +129,14 @@ class TestRunInferenceCE:
         fewer than ``k`` items — or the PAD token "-1" as an item. The
         oracle gives index 0 the second-highest logit on purpose."""
         result = run_inference(str(ce_task_dir), str(eval_csv), str(tmp_path / "r.json"), k=4)
-        for user, items in zip(result["user"], result["top10s"]):
+        for user, items in zip(result["user"], result["top_k"]):
             assert len(items) == 4
             assert set(items) == set(ITEM_IDX)
             assert items[0] == TRUTH[user]
 
     def test_k_larger_than_catalog_returns_whole_catalog(self, ce_task_dir, eval_csv, tmp_path):
         result = run_inference(str(ce_task_dir), str(eval_csv), str(tmp_path / "r.json"), k=50)
-        for items in result["top10s"]:
+        for items in result["top_k"]:
             assert sorted(items) == sorted(ITEM_IDX)
 
 

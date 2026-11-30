@@ -70,9 +70,11 @@ mars-rec predict \
 
 ```json
 {
-  "top10s": [[101, 57, 9], ["…"]],
+  "top_k":  [[101, 57, 9], ["…"]],
+  "k":      3,
   "user":   [1, 2],
-  "time":   12.34
+  "time":   12.34,
+  "top10s": [[101, 57, 9], ["…"]]
 }
 ```
 
@@ -87,7 +89,10 @@ mars-rec predict \
 
 `--data` accepts `.parquet` or `.csv`. Keep in mind:
 
-- the key is always `top10s`, whatever the value of `--top-k`;
+- `top_k[i]` holds the items for `user[i]`, best first, and `k` is the `--top-k` that was used;
+- `top10s` is a deprecated copy of `top_k`, named before `--top-k` existed. It is written by default
+  for backward compatibility and will be removed in 0.3.0. Read `top_k`, and pass
+  `--no-legacy-top10s` to drop the copy now, which halves the file;
 - the result never contains [reserved index slots](../concepts/index-mapping.md#reserved-slots):
   unknown / `NaN` / pad logits are masked before the top-k is taken, so every user gets `k` real items
   (when the catalogue has at least `k` items).
