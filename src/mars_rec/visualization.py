@@ -32,7 +32,6 @@ import itertools
 import json
 import logging
 import os
-import pickle
 import re
 from collections import defaultdict
 from copy import deepcopy
@@ -44,6 +43,7 @@ import torch.nn as nn
 
 from mars_rec.meta_config import Column, IOType, ProjectConfig
 from mars_rec.utils.files import find_checkpoint, get_index_mapping_path, get_params
+from mars_rec.utils.serialization import load_checkpoint_state_dict, load_index_mapping
 from mars_rec.utils.reflection import load_attr
 
 logger = logging.getLogger(__name__)
@@ -1445,8 +1445,7 @@ def load_model_from_task(
     project_config: ProjectConfig = deepcopy(load_attr(project_path, ProjectConfig))
 
     idx_path = get_index_mapping_path(task_dir)
-    with open(idx_path, "rb") as f:
-        index_mapping = pickle.load(f)
+    index_mapping = load_index_mapping(idx_path)
 
     module_class = load_attr(module_class_path, nn.Module)
     model = module_class(
@@ -1458,9 +1457,7 @@ def load_model_from_task(
     if load_weights:
         ckpt_path = find_checkpoint(task_dir)
         if ckpt_path is not None:
-            checkpoint = torch.load(ckpt_path, map_location=device, weights_only=False)
-            state_dict = {k.replace("module.", ""): v for k, v in checkpoint["state_dict"].items()}
-            model.load_state_dict(state_dict)
+            model.load_state_dict(load_checkpoint_state_dict(ckpt_path, map_location=device))
 
     model.eval()
     return model, project_config, index_mapping, params

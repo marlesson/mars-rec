@@ -25,6 +25,7 @@ The `Makefile` loads `.env` automatically. You can also override a value per inv
 | `PYTHONPATH` | — | Must include the directory that contains your project package |
 | `PYTHONHASHSEED` | set to `seed` at runtime | Reproducibility |
 | `MARS_REC_PARALLEL_MIN_ROWS` | `2000000` | Row count from which parsing and remapping array columns uses a `multiprocessing.Pool`. Smaller frames are processed in-process, which is faster than starting workers. `0` always uses the pool, a negative value never does |
+| `MARS_REC_TRUST_ARTIFACTS` | unset | `1` allows checkpoints and index mappings that need full unpickling (see [Loading artifacts safely](inference-evaluation.md#loading-artifacts-safely)). Set it only for files you produced yourself |
 | `CUDA_VISIBLE_DEVICES` | all GPUs | Which GPU `--device cuda` trains on (it always uses the first visible one) |
 
 ## Read by the build tooling

@@ -1,6 +1,6 @@
 # `mars_rec.utils`
 
-Helpers for artifact paths, index mapping, logging, plots and dynamic imports.
+Helpers for artifact paths, safe artifact loading, index mapping, logging, plots and dynamic imports.
 
 ::: mars_rec.utils.files
     options:
@@ -23,6 +23,10 @@ Helpers for artifact paths, index mapping, logging, plots and dynamic imports.
       show_root_full_path: true
 
 ::: mars_rec.utils.logging
+    options:
+      show_root_full_path: true
+
+::: mars_rec.utils.serialization
     options:
       show_root_full_path: true
 

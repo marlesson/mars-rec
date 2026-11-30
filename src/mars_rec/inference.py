@@ -23,7 +23,6 @@ Usage (CLI)::
 import json
 import logging
 import os
-import pickle
 import time
 from copy import deepcopy
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -58,6 +57,7 @@ from mars_rec.utils.files import (
 from mars_rec.utils.index_mapping import is_reserved_key, transform_with_indexing
 from mars_rec.utils.logging import banner, setup_logging
 from mars_rec.utils.reflection import load_attr
+from mars_rec.utils.serialization import load_checkpoint_state_dict, load_index_mapping
 
 setup_logging()
 logger = logging.getLogger(__name__)
@@ -95,8 +95,7 @@ def load_trained_model(
 
     # --- index mapping ---
     idx_path = get_index_mapping_path(task_dir)
-    with open(idx_path, "rb") as f:
-        index_mapping: Dict[str, Dict[Any, int]] = pickle.load(f)
+    index_mapping: Dict[str, Dict[Any, int]] = load_index_mapping(idx_path)
 
     # --- model ---
     module_class = load_attr(module_class_path, nn.Module)
@@ -111,9 +110,7 @@ def load_trained_model(
     ckpt_path = find_checkpoint(task_dir)
     if ckpt_path is None:
         raise FileNotFoundError(f"No checkpoint found in {task_dir}")
-    checkpoint = torch.load(ckpt_path, map_location=torch_device, weights_only=False)
-    state_dict = {k.replace("module.", ""): v for k, v in checkpoint["state_dict"].items()}
-    model.load_state_dict(state_dict)
+    model.load_state_dict(load_checkpoint_state_dict(ckpt_path, map_location=torch_device))
     model.eval()
 
     return model, project_config, index_mapping, params
