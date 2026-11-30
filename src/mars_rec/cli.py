@@ -565,6 +565,66 @@ def predict(model_dir, task_id, data, output, batch_size, top_k, device, legacy_
     )
 
 
+@cli.command("export")
+@click.option("--model-dir", required=False, default=None, help="Full path to the model task directory.")
+@click.option(
+    "--task-id", required=False, default=None, help="Task ID (looks up inside the standard results directory)."
+)
+@click.option(
+    "--format",
+    "fmt",
+    type=click.Choice(["pt2", "torchscript", "onnx"]),
+    default="pt2",
+    show_default=True,
+    help="pt2 = torch.export (recommended); torchscript = torch.jit.trace; onnx needs onnx + onnxscript.",
+)
+@click.option("--output", default=None, help="Output directory (default: <task>/model/export/).")
+@click.option(
+    "--data",
+    default=None,
+    help="Raw example rows (parquet or CSV), pre-processed like predict. Required for array / sequence inputs.",
+)
+@click.option("--batch-size", default=8, type=int, help="Example rows to export and check with.")
+@click.option("--device", default="cpu", help="Device to export on.")
+def export(model_dir, task_id, fmt, output, data, batch_size, device):
+    """Export a trained model (pt2 / TorchScript / ONNX) with an export.json manifest.
+
+    The exported graph takes the indexed inputs of ``forward`` (dynamic batch
+    dimension); it is reloaded and checked against the model before this
+    command succeeds. See :mod:`mars_rec.export`.
+    """
+    cwd = os.getcwd()
+    if cwd not in sys.path:
+        sys.path.insert(0, cwd)
+
+    if model_dir is None and task_id is None:
+        click.echo("Error: Provide either --model-dir or --task-id.", err=True)
+        raise SystemExit(1)
+    if model_dir is None:
+        model_dir = os.path.join(_get_results_dir(), task_id)
+    if not os.path.isdir(model_dir):
+        click.echo(f"Error: Directory not found: {model_dir}", err=True)
+        raise SystemExit(1)
+
+    from mars_rec.export import ExportError, export_model
+
+    try:
+        manifest = export_model(
+            model_dir, fmt=fmt, output_dir=output, data_path=data, batch_size=batch_size, device=device
+        )
+    except ExportError as e:
+        click.echo(f"Error: {e}", err=True)
+        raise SystemExit(1)
+    target = output or os.path.join(model_dir, "model", "export")
+    check = manifest["check"]
+    click.echo(f"Exported {fmt}: {os.path.join(target, manifest['file'])}")
+    click.echo(
+        "Check: "
+        + ("passed (max abs diff %.2g)" % check["max_abs_diff_example"] if check["checked"] else check["reason"])
+    )
+    click.echo(f"Manifest: {os.path.join(target, 'export.json')}")
+
+
 @cli.command("evaluate")
 @click.option("--model-dir", required=False, default=None, help="Full path to the model task directory.")
 @click.option(
