@@ -3,22 +3,31 @@
 Every function returns a ``matplotlib.figure.Figure`` so the caller
 can either save it (``fig.savefig(...)``) or render inline. The
 training task uses :func:`plot_history`, :func:`plot_scores`,
-:func:`plot_roc_curve`, :func:`plot_precision_recall_curve` and
-:func:`plot_confusion_matrix` to write ``plot_history.jpg``,
-``plot_scores.png`` etc. into the run's output directory.
+:func:`plot_ranking_metrics`, :func:`plot_roc_curve`,
+:func:`plot_precision_recall_curve` and :func:`plot_confusion_matrix`
+to write ``plot_history.jpg``, ``plots/scores.png`` etc. into the run's
+output directory.
+
+All figures share one layout and the tokens of :mod:`mars_rec.utils.style`:
+a header (``<model> · <chart>`` plus a gray line with the run id and its
+main parameters), left-aligned panel titles, blue for train / the model,
+red for validation, gray for every reference line, and text in ink colors.
 """
 
 import functools
-from typing import Optional
+import math
+import re
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.figure import Figure
 from matplotlib.colors import LinearSegmentedColormap
-import pandas as pd
+from matplotlib.figure import Figure
+from matplotlib.ticker import MaxNLocator
 import numpy as np
+import pandas as pd
 from sklearn.metrics import (
     confusion_matrix,
     roc_curve,
@@ -27,24 +36,59 @@ from sklearn.metrics import (
     average_precision_score,
 )
 
-# Consistent style: a white background with a light grid ("whitegrid") and
-# the "muted" palette, applied only while our figures are drawn so importing
-# mars_rec never changes the caller's global matplotlib settings.
-_PALETTE = ["#4878D0", "#EE854A", "#6ACC64", "#D65F5F", "#956CB4", "#8C613C", "#DC7EC0", "#797979", "#D5BB67"]
-_TRAIN_COLOR = _PALETTE[0]  # blue
-_VAL_COLOR = _PALETTE[3]  # red/coral
+from mars_rec.utils.style import (
+    FONT_STACK,
+    GRID_COLOR,
+    INK,
+    INK_MUTED,
+    MODEL_COLOR,
+    PALETTE,
+    REFERENCE_COLOR,
+    SPINE_COLOR,
+    SURFACE,
+    TRAIN_COLOR,
+    VALIDATION_COLOR,
+)
+
+# Applied only while our figures are drawn, so importing mars_rec never
+# changes the caller's global matplotlib settings.
 _STYLE = {
-    "axes.facecolor": "white",
-    "axes.edgecolor": "#CCCCCC",
+    "figure.facecolor": SURFACE,
+    "savefig.facecolor": SURFACE,
+    "axes.facecolor": SURFACE,
+    "axes.edgecolor": SPINE_COLOR,
+    "axes.labelcolor": INK,
+    "axes.titlecolor": INK,
+    "axes.titlesize": 11.5,
+    "axes.titleweight": "bold",
+    "axes.titlelocation": "left",
+    "axes.titlepad": 8,
     "axes.grid": True,
     "axes.axisbelow": True,
-    "axes.prop_cycle": matplotlib.cycler(color=_PALETTE),
-    "grid.color": "#CCCCCC",
+    "axes.prop_cycle": matplotlib.cycler(color=PALETTE),
+    "grid.color": GRID_COLOR,
     "grid.linestyle": "-",
-    "font.size": 10.5,
+    "grid.linewidth": 0.8,
+    "xtick.color": SPINE_COLOR,
+    "ytick.color": SPINE_COLOR,
+    "xtick.labelcolor": INK_MUTED,
+    "ytick.labelcolor": INK_MUTED,
+    "xtick.labelsize": 9,
+    "ytick.labelsize": 9,
+    "lines.linewidth": 2,
+    "legend.frameon": False,
+    "legend.fontsize": 9,
+    "legend.labelcolor": INK,
+    "text.color": INK,
+    "font.size": 10,
     "font.family": ["sans-serif"],
-    "font.sans-serif": ["Arial", "DejaVu Sans", "Liberation Sans", "Bitstream Vera Sans", "sans-serif"],
+    "font.sans-serif": FONT_STACK,
 }
+
+_HEADER_TITLE_IN = 0.34
+_HEADER_LINE_IN = 0.2
+_BOX = dict(boxstyle="round,pad=0.4", facecolor=SURFACE, edgecolor=SPINE_COLOR)
+_ACRONYMS = {"ndcg": "NDCG", "mrr": "MRR", "map": "MAP", "auc": "AUC", "roc": "ROC", "mse": "MSE", "f1": "F1"}
 
 
 def _styled(fn):
@@ -63,9 +107,84 @@ def _despine(ax) -> None:
     ax.spines[["top", "right"]].set_visible(False)
 
 
+def _short_id(task_id: str) -> str:
+    return task_id.split("____")[-1][:10] if "____" in task_id else task_id[:10]
+
+
+def _subtitle(task_id: Optional[str], extra_info: Optional[dict]) -> str:
+    """``<hash> · key value · ...``; parameters without a value are left out."""
+    parts = [_short_id(task_id)] if task_id else []
+    for key, value in (extra_info or {}).items():
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue
+        parts.append(f"{key} {value}")
+    return "  ·  ".join(parts)
+
+
+def _figure(
+    n_panels: int = 1,
+    ncols: Optional[int] = None,
+    panel_size: Tuple[float, float] = (5.2, 3.6),
+    header_lines: int = 1,
+):
+    """A figure with a header strip on top and ``n_panels`` axes below it.
+
+    Returns ``(fig, header, axes)``; ``header`` is the sub-figure that
+    :func:`_draw_header` writes into, so titles never overlap the panels.
+    """
+    ncols = max(1, min(n_panels, ncols or 3))
+    nrows = math.ceil(n_panels / ncols)
+    body_h = panel_size[1] * nrows
+    header_h = _HEADER_TITLE_IN + _HEADER_LINE_IN * header_lines
+    fig = plt.figure(figsize=(panel_size[0] * ncols, body_h + header_h), layout="constrained")
+    header, body = fig.subfigures(2, 1, height_ratios=[header_h, body_h])
+    axes = list(body.subplots(nrows, ncols, squeeze=False).ravel())
+    for ax in axes[n_panels:]:
+        ax.remove()
+    return fig, header, axes[:n_panels]
+
+
+def _draw_header(header, chart: str, model_name: Optional[str], lines: Sequence[str]) -> None:
+    """Title ``<model> · <chart>`` and gray detail lines, left-aligned."""
+    title = f"{model_name}  ·  {chart}" if model_name else chart
+    header.text(0.0, 1.0, title, ha="left", va="top", fontsize=13, fontweight="bold", color=INK)
+    height = _HEADER_TITLE_IN + _HEADER_LINE_IN * max(1, len(lines))
+    for i, line in enumerate(line for line in lines if line):
+        y = 1.0 - (_HEADER_TITLE_IN + _HEADER_LINE_IN * i) / height
+        header.text(0.0, y, line, ha="left", va="top", fontsize=9, color=INK_MUTED)
+
+
+def _display_name(metric: str) -> str:
+    """``val_ndcg@10`` → ``NDCG@10``; ``binary_accuracy`` → ``Binary accuracy``."""
+    name = metric[4:] if metric.startswith("val_") else metric
+    base, _, k = name.partition("@")
+    words = [_ACRONYMS.get(w, w) for w in base.split("_") if w]
+    text = " ".join(words) or name
+    if text[:1].islower():
+        text = text[0].upper() + text[1:]
+    return f"{text}@{k}" if k else text
+
+
+def selected_epoch_row(
+    history_df: pd.DataFrame, monitor_metric: str = "val_loss", monitor_mode: str = "min"
+) -> Optional[int]:
+    """Row of ``history_df`` that ``ModelCheckpoint`` kept: best ``monitor_metric`` for ``monitor_mode``.
+
+    Same rule as ``metadata.json``'s ``history.best_epoch``. ``None`` when the
+    column is missing or empty.
+    """
+    if monitor_metric not in history_df.columns:
+        return None
+    values = history_df[monitor_metric].dropna()
+    if values.empty:
+        return None
+    label = values.idxmax() if monitor_mode == "max" else values.idxmin()
+    return int(history_df.index.get_loc(label))
+
+
 def _density_histogram(ax, values: np.ndarray, color, max_kde_points: int = 10_000) -> None:
     """Density histogram plus a Gaussian KDE line (Scott's bandwidth)."""
-    ax.hist(values, bins="auto", density=True, color=color, edgecolor="white", linewidth=0.5, alpha=0.6)
+    ax.hist(values, bins="auto", density=True, color=color, edgecolor=SURFACE, linewidth=0.5, alpha=0.55)
     std = values.std()
     if len(values) < 2 or std == 0:
         return  # a KDE is undefined for a single or constant value
@@ -76,7 +195,37 @@ def _density_histogram(ax, values: np.ndarray, color, max_kde_points: int = 10_0
     grid = np.linspace(values.min(), values.max(), 200)
     z = (grid[:, None] - values[None, :]) / bandwidth
     density = np.exp(-0.5 * z**2).sum(axis=1) / (len(values) * bandwidth * np.sqrt(2 * np.pi))
-    ax.plot(grid, density, color=color, linewidth=1.5)
+    ax.plot(grid, density, color=color, linewidth=2)
+
+
+def _operating_point_label(threshold: float, threshold_source: Optional[str]) -> str:
+    source = f" ({threshold_source})" if threshold_source else ""
+    return f"p ≥ {threshold:.3g}{source}"
+
+
+def _annotate_point(ax, x: float, y: float, text: str) -> None:
+    """Ink ring on the curve plus a boxed label, placed away from the nearest edge."""
+    ax.plot(x, y, "o", markersize=10, markerfacecolor="none", markeredgecolor=INK, markeredgewidth=1.5, zorder=5)
+    dx = -16 if x > 0.55 else 16
+    dy = -36 if y > 0.45 else 24
+    ax.annotate(
+        text,
+        xy=(x, y),
+        xytext=(dx, dy),
+        textcoords="offset points",
+        ha="right" if dx < 0 else "left",
+        multialignment="left",
+        fontsize=8.5,
+        color=INK,
+        arrowprops=dict(arrowstyle="-", color=INK_MUTED, lw=0.8),
+        bbox=_BOX,
+        zorder=6,
+    )
+
+
+# =============================================================================
+# Training history
+# =============================================================================
 
 
 @_styled
@@ -85,115 +234,109 @@ def plot_history(
     model_name: Optional[str] = None,
     task_id: Optional[str] = None,
     extra_info: Optional[dict] = None,
+    monitor_metric: Optional[str] = None,
+    monitor_mode: Optional[str] = None,
 ) -> Figure:
     """Plot training history curves (train vs validation) for each metric.
+
+    One panel per training metric (with its ``val_`` counterpart). When the
+    monitored metric only exists on validation (e.g. ``val_ndcg@10`` from
+    ranking validation) it gets its own panel, drawn first. Every panel marks
+    the epoch the checkpoint kept, i.e. the best ``monitor_metric`` for
+    ``monitor_mode`` (default ``val_loss`` / ``min``, as in training).
 
     Args:
         history_df: DataFrame with columns epoch, metric, val_metric, ...
         model_name: Model class name for the title.
         task_id: Task ID hash for identification.
         extra_info: Dict of extra metadata to show (e.g. lr, batch_size).
+        monitor_metric: Metric that selected the checkpoint (default ``val_loss``).
+        monitor_mode: ``"min"`` or ``"max"`` (default ``"min"``).
     """
-    metrics = [
-        col
-        for col in history_df.columns
-        if col != "epoch" and not col.startswith("val_") and not col.startswith("running_")
-    ]
-
-    n_metrics = len(metrics)
-    fig, axes = plt.subplots(
-        1,
-        n_metrics,
-        figsize=(6 * n_metrics, 4.5),
-        squeeze=False,
+    monitor_metric = monitor_metric or "val_loss"
+    monitor_mode = monitor_mode or "min"
+    columns = list(history_df.columns)
+    epochs = (
+        history_df["epoch"].to_numpy() if "epoch" in history_df.columns else np.arange(len(history_df), dtype=float)
     )
-    axes = axes.flatten()
+    train_metrics = [c for c in columns if c != "epoch" and not c.startswith(("val_", "running_"))]
 
-    for i, metric in enumerate(metrics):
-        ax = axes[i]
-        epochs = history_df["epoch"] if "epoch" in history_df else range(len(history_df))
+    panels: List[Tuple[str, List[Tuple[str, str, str]]]] = []
+    if monitor_metric in columns and monitor_metric.startswith("val_") and monitor_metric[4:] not in train_metrics:
+        panels.append((monitor_metric, [("Validation", monitor_metric, VALIDATION_COLOR)]))
+    for metric in train_metrics:
+        series = [("Train", metric, TRAIN_COLOR)]
+        if f"val_{metric}" in columns:
+            series.append(("Validation", f"val_{metric}", VALIDATION_COLOR))
+        panels.append((metric, series))
 
-        # Train line
-        ax.plot(
-            epochs,
-            history_df[metric],
-            color=_TRAIN_COLOR,
-            linewidth=2,
-            label="Train",
-            marker="o",
-            markersize=3,
-        )
+    row = selected_epoch_row(history_df, monitor_metric, monitor_mode)
+    selected = None if row is None else epochs[row]
+    lines = [_subtitle(task_id, extra_info)]
+    if selected is not None:
+        lines.append(f"Checkpoint: epoch {selected:g}, the {monitor_mode} of {monitor_metric} (dashed line)")
 
-        # Validation line
-        val_col = f"val_{metric}"
-        if val_col in history_df.columns:
+    fig, header, axes = _figure(max(1, len(panels)), panel_size=(5.0, 3.5), header_lines=len(lines))
+    _draw_header(header, "Training history", model_name, lines)
+
+    if not panels:
+        axes[0].text(0.5, 0.5, "No metrics recorded", ha="center", va="center", color=INK_MUTED)
+        axes[0].set_axis_off()
+        return fig
+
+    for ax, (metric, series) in zip(axes, panels):
+        for label, column, color in series:
             ax.plot(
                 epochs,
-                history_df[val_col],
-                color=_VAL_COLOR,
-                linewidth=2,
-                label="Validation",
-                marker="s",
-                markersize=3,
+                history_df[column].to_numpy(dtype=float),
+                color=color,
+                label=label,
+                marker="o",
+                markersize=5,
+                markeredgecolor=SURFACE,
+                markeredgewidth=1,
             )
+        if selected is not None:
+            ax.axvline(selected, color=INK_MUTED, linestyle="--", linewidth=1, zorder=1)
+            monitored = [column for _, column, _ in series if column == monitor_metric]
+            if monitored:
+                value = float(history_df[monitor_metric].iloc[row])
+                ax.plot(
+                    selected,
+                    value,
+                    "o",
+                    markersize=11,
+                    markerfacecolor="none",
+                    markeredgecolor=INK,
+                    markeredgewidth=1.5,
+                    zorder=5,
+                )
+                ax.annotate(
+                    f"{value:.4g}",
+                    xy=(selected, value),
+                    xytext=(8, 8),
+                    textcoords="offset points",
+                    fontsize=8.5,
+                    color=INK,
+                    fontweight="bold",
+                )
 
-            # Annotate best validation value
-            valid_vals = history_df[val_col].dropna()
-            if valid_vals.empty:
-                continue
-
-            if "loss" in metric:
-                best_idx = valid_vals.idxmin()
-            else:
-                best_idx = valid_vals.idxmax()
-
-            best_epoch = int(epochs.iloc[best_idx]) if hasattr(epochs, "iloc") else best_idx
-            best_val = history_df[val_col].iloc[best_idx]
-
-            ax.axvline(best_epoch, color=_VAL_COLOR, linestyle="--", alpha=0.4, linewidth=1)
-            ax.annotate(
-                f"best: {best_val:.4f}\n(epoch {best_epoch})",
-                xy=(best_epoch, best_val),
-                xytext=(12, -12 if "loss" not in metric else 12),
-                textcoords="offset points",
-                fontsize=8,
-                color=_VAL_COLOR,
-                fontweight="bold",
-                arrowprops=dict(arrowstyle="->", color=_VAL_COLOR, lw=1),
-            )
-
-        # Formatting
-        display_name = metric.replace("_", " ").title()
-        ax.set_title(display_name, fontsize=13, fontweight="bold", pad=10)
-        ax.set_xlabel("Epoch", fontsize=10)
-        ax.set_ylabel(display_name, fontsize=10)
-        ax.legend(frameon=True, fancybox=True, shadow=False, fontsize=9)
-        ax.tick_params(labelsize=9)
-
-        if metric == "loss":
-            ax.set_yscale("log")
-
+        title = _display_name(metric)
+        if metric == monitor_metric or f"val_{metric}" == monitor_metric:
+            title += "  ·  monitored"
+        ax.set_title(title)
+        ax.set_xlabel("Epoch", color=INK_MUTED, fontsize=9)
+        ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+        if len(series) > 1:
+            ax.legend(loc="best")
         _despine(ax)
 
-    # Suptitle with model info
-    title_parts = []
-    if model_name:
-        title_parts.append(model_name)
-    if task_id:
-        short_hash = task_id.split("____")[-1][:10] if "____" in task_id else task_id[:10]
-        title_parts.append(f"[{short_hash}]")
-
-    suptitle = " ".join(title_parts) if title_parts else "Training History"
-    fig.suptitle(suptitle, fontsize=14, fontweight="bold", y=1.02)
-
-    # Subtitle with extra info
-    if extra_info:
-        info_str = "  |  ".join(f"{k}: {v}" for k, v in extra_info.items())
-        fig.text(0.5, 0.97, info_str, ha="center", fontsize=9, color="gray", style="italic")
-
-    fig.tight_layout(rect=[0, 0, 1, 0.95])
-
     return fig
+
+
+# =============================================================================
+# Score distribution
+# =============================================================================
 
 
 @_styled
@@ -202,6 +345,7 @@ def plot_scores(
     model_name: Optional[str] = None,
     task_id: Optional[str] = None,
     extra_info: Optional[dict] = None,
+    score_label: str = "Model score",
 ) -> Figure:
     """Plot the distribution of prediction scores on the test set.
 
@@ -210,80 +354,159 @@ def plot_scores(
         model_name: Model class name for the title.
         task_id: Task ID hash for identification.
         extra_info: Dict of extra metadata to show.
+        score_label: x-axis label; say what the score is (e.g. ``"Model score (logit)"``).
     """
-    scores = np.array(scores)
+    scores = np.asarray(scores, dtype=float).ravel()
 
-    fig, ax = plt.subplots(figsize=(7, 4.5))
+    fig, header, (ax,) = _figure(1, panel_size=(7.0, 4.0))
+    _draw_header(header, "Score distribution", model_name, [_subtitle(task_id, extra_info)])
 
-    # Histogram + KDE
-    _density_histogram(ax, scores.astype(float).ravel(), _TRAIN_COLOR)
+    _density_histogram(ax, scores, MODEL_COLOR)
 
-    # Stats annotations
-    mean_val = np.mean(scores)
-    median_val = np.median(scores)
-    std_val = np.std(scores)
+    mean_val = float(np.mean(scores))
+    median_val = float(np.median(scores))
+    ax.axvline(mean_val, color=INK, linestyle="--", linewidth=1.2, label=f"Mean {mean_val:.4g}")
+    ax.axvline(median_val, color=INK_MUTED, linestyle=":", linewidth=1.5, label=f"Median {median_val:.4g}")
 
-    ax.axvline(mean_val, color=_VAL_COLOR, linestyle="--", linewidth=1.5, label=f"Mean: {mean_val:.4f}")
-    ax.axvline(median_val, color=_PALETTE[2], linestyle=":", linewidth=1.5, label=f"Median: {median_val:.4f}")
-
-    # Stats box
-    stats_text = (
-        f"N = {len(scores):,}\n"
-        f"Mean = {mean_val:.4f}\n"
-        f"Std = {std_val:.4f}\n"
-        f"Min = {scores.min():.4f}\n"
-        f"Max = {scores.max():.4f}"
-    )
-    props = dict(boxstyle="round,pad=0.4", facecolor="white", edgecolor="lightgray", alpha=0.9)
+    stats_text = f"N    {len(scores):,}\nStd  {np.std(scores):.4g}\nMin  {scores.min():.4g}\nMax  {scores.max():.4g}"
     ax.text(
-        0.97,
-        0.95,
+        0.98,
+        0.96,
         stats_text,
         transform=ax.transAxes,
-        fontsize=9,
-        verticalalignment="top",
-        horizontalalignment="right",
-        bbox=props,
+        fontsize=8.5,
+        va="top",
+        ha="right",
+        bbox=_BOX,
         family="monospace",
+        color=INK,
     )
 
-    # Formatting
-    ax.set_xlabel("Prediction Score", fontsize=11)
-    ax.set_ylabel("Density", fontsize=11)
-    ax.legend(frameon=True, fancybox=True, fontsize=9, loc="upper left")
-    ax.tick_params(labelsize=9)
+    ax.set_xlabel(score_label, color=INK_MUTED, fontsize=9)
+    ax.set_ylabel("Density", color=INK_MUTED, fontsize=9)
+    ax.legend(loc="upper left")
     _despine(ax)
-
-    # Title with model info
-    title_parts = ["Score Distribution"]
-    if model_name:
-        title_parts = [model_name, "— Score Distribution"]
-    ax.set_title(" ".join(title_parts), fontsize=13, fontweight="bold", pad=10)
-
-    # Subtitle
-    subtitle_parts = []
-    if task_id:
-        short_hash = task_id.split("____")[-1][:10] if "____" in task_id else task_id[:10]
-        subtitle_parts.append(f"[{short_hash}]")
-    if extra_info:
-        subtitle_parts.append("  |  ".join(f"{k}: {v}" for k, v in extra_info.items()))
-    if subtitle_parts:
-        fig.text(0.5, 0.96, "  ".join(subtitle_parts), ha="center", fontsize=9, color="gray", style="italic")
-
-    fig.tight_layout(rect=[0, 0, 1, 0.94])
-
     return fig
 
 
-def _make_subtitle(task_id: Optional[str], extra_info: Optional[dict]) -> Optional[str]:
-    """Build a subtitle string from task_id and extra_info."""
-    parts = []
-    if task_id:
-        short_hash = task_id.split("____")[-1][:10] if "____" in task_id else task_id[:10]
-        parts.append(f"[{short_hash}]")
-    if extra_info:
-        parts.append("  |  ".join(f"{k}: {v}" for k, v in extra_info.items()))
-    return "  ".join(parts) if parts else None
+# =============================================================================
+# Ranking metrics vs. the popularity baseline
+# =============================================================================
+
+_ACCURACY_FAMILIES = ["ndcg", "hit_rate", "recall", "precision", "mrr", "map"]
+_BEYOND_ACCURACY_FAMILIES = ["coverage", "novelty", "gini", "avg_popularity"]
+_FAMILY_NOTES = {
+    "coverage": "share of the catalog recommended",
+    "novelty": "higher = less popular items",
+    "gini": "lower = exposure spread more evenly",
+    "avg_popularity": "lower = less popular items",
+}
+_METRIC_KEY = re.compile(r"^(?P<family>.+)@(?P<k>\d+)$")
+
+
+def _metric_families(metrics: Mapping[str, float]) -> Dict[str, Dict[int, float]]:
+    families: Dict[str, Dict[int, float]] = {}
+    for key, value in metrics.items():
+        match = _METRIC_KEY.match(key)
+        if match and value is not None and np.isfinite(value):
+            families.setdefault(match["family"], {})[int(match["k"])] = float(value)
+    return families
+
+
+@_styled
+def plot_ranking_metrics(
+    metrics: Mapping[str, float],
+    baseline: Optional[Mapping[str, float]] = None,
+    model_name: Optional[str] = None,
+    task_id: Optional[str] = None,
+    extra_info: Optional[dict] = None,
+    baseline_label: str = "Popularity",
+) -> Optional[Figure]:
+    """Grouped bars of the model's ``<metric>@k`` values next to a baseline.
+
+    One panel per metric family (accuracy first, then beyond-accuracy), one
+    bar pair per cut-off ``k``. Accuracy panels label each model bar with
+    its relative difference to the baseline. A family whose values equal an
+    earlier one's at every ``k`` (``recall`` and ``hit_rate`` with one relevant
+    item per query, ``map`` and ``mrr``) is drawn once. Returns ``None`` when
+    ``metrics`` holds no ``<metric>@k`` entries.
+
+    Args:
+        metrics: Model metrics, e.g. ``{"ndcg@10": 0.37, ...}``.
+        baseline: Baseline metrics with the same keys (optional).
+        model_name: Model class name for the title.
+        task_id: Task ID hash for identification.
+        extra_info: Dict of extra metadata to show.
+        baseline_label: Legend name of the baseline.
+    """
+    model = _metric_families(metrics)
+    base = _metric_families(baseline or {})
+    if not model:
+        return None
+
+    ordered = [f for f in _ACCURACY_FAMILIES + _BEYOND_ACCURACY_FAMILIES if f in model]
+    ordered += sorted(f for f in model if f not in ordered)
+    families: List[str] = []
+    for family in ordered:
+        duplicate = any(model[family] == model[f] and base.get(family) == base.get(f) for f in families)
+        if not duplicate:
+            families.append(family)
+
+    fig, header, axes = _figure(len(families), ncols=4, panel_size=(3.4, 2.9))
+    _draw_header(header, "Ranking metrics", model_name, [_subtitle(task_id, extra_info)])
+
+    width = 0.38
+    for ax, family in zip(axes, families):
+        ks = sorted(model[family])
+        x = np.arange(len(ks))
+        has_base = all(k in base.get(family, {}) for k in ks)
+        model_vals = [model[family][k] for k in ks]
+        offset = width / 2 if has_base else 0
+        bars = ax.bar(x - offset, model_vals, width, color=MODEL_COLOR, edgecolor=SURFACE, linewidth=1, label="Model")
+        top = max(model_vals)
+        if has_base:
+            base_vals = [base[family][k] for k in ks]
+            ax.bar(
+                x + offset,
+                base_vals,
+                width,
+                color=REFERENCE_COLOR,
+                edgecolor=SURFACE,
+                linewidth=1,
+                label=baseline_label,
+            )
+            top = max(top, max(base_vals))
+            if family not in _BEYOND_ACCURACY_FAMILIES:
+                for bar, m, b in zip(bars, model_vals, base_vals):
+                    if b > 0:
+                        ax.annotate(
+                            f"{(m - b) / b:+.0%}",
+                            xy=(bar.get_x() + bar.get_width() / 2, bar.get_height()),
+                            xytext=(0, 3),
+                            textcoords="offset points",
+                            ha="center",
+                            fontsize=7.5,
+                            color=INK_MUTED,
+                        )
+        ax.set_ylim(0, top * 1.18 if top > 0 else 1)
+        ax.set_xticks(x, [f"@{k}" for k in ks])
+        ax.grid(axis="x", visible=False)
+        ax.set_title(_display_name(family))
+        note = _FAMILY_NOTES.get(family)
+        if note:
+            ax.text(0.0, 1.0, note, transform=ax.transAxes, fontsize=7.5, color=INK_MUTED, va="bottom")
+            ax.set_title(_display_name(family), pad=16)
+        _despine(ax)
+
+    handles, labels = axes[0].get_legend_handles_labels()
+    if len(handles) > 1:
+        header.legend(handles, labels, loc="upper right", ncols=len(handles), frameon=False)
+    return fig
+
+
+# =============================================================================
+# Binary classification: confusion matrix, ROC, precision-recall
+# =============================================================================
 
 
 @_styled
@@ -294,6 +517,8 @@ def plot_confusion_matrix(
     model_name: Optional[str] = None,
     task_id: Optional[str] = None,
     extra_info: Optional[dict] = None,
+    threshold_source: Optional[str] = None,
+    reference_positive_rate: Optional[float] = None,
 ) -> Figure:
     """Plot a confusion matrix for binary classification.
 
@@ -304,6 +529,9 @@ def plot_confusion_matrix(
         model_name: Model class name for the title.
         task_id: Task ID hash for identification.
         extra_info: Dict of extra metadata to show.
+        threshold_source: Where ``threshold`` comes from (e.g. ``"validation"``), shown next to it.
+        reference_positive_rate: Positive rate of the split the threshold was chosen on,
+            shown next to this split's rate (probabilities follow the rate the model was trained on).
     """
     y_true = np.array(y_true).astype(int)
     y_pred = (np.array(y_scores) >= threshold).astype(int)
@@ -318,13 +546,13 @@ def plot_confusion_matrix(
     row_sums[row_sums == 0] = 1  # avoid division-by-zero on empty rows
     cm_norm = cm.astype(float) / row_sums
 
-    fig, ax = plt.subplots(figsize=(5.5, 5))
+    fig, header, (ax, side) = _figure(2, ncols=2, panel_size=(3.6, 3.9))
+    _draw_header(header, "Confusion matrix", model_name, [_subtitle(task_id, extra_info)])
+    side.set_axis_off()
 
-    # Custom colormap
-    cmap = LinearSegmentedColormap.from_list("custom", ["#FFFFFF", _TRAIN_COLOR], N=256)
-
+    cmap = LinearSegmentedColormap.from_list("mars_rec_blue", [SURFACE, MODEL_COLOR], N=256)
     # Heatmap: cell (i, j) spans [j, j+1] x [i, i+1], row 0 at the top.
-    ax.pcolormesh(cm, cmap=cmap, edgecolors="white", linewidth=1.5)
+    ax.pcolormesh(cm_norm, cmap=cmap, vmin=0, vmax=1, edgecolors=SURFACE, linewidth=2)
     ax.set_xlim(0, cm.shape[1])
     ax.set_ylim(cm.shape[0], 0)
     ax.set_aspect("equal")
@@ -334,77 +562,45 @@ def plot_confusion_matrix(
     for spine in ax.spines.values():
         spine.set_visible(False)
 
-    # Annotate cells with count and percentage
     for i in range(cm.shape[0]):
         for j in range(cm.shape[1]):
-            count = cm[i, j]
-            pct = cm_norm[i, j] * 100
-            text_color = "white" if pct > 55 else "black"
+            share = cm_norm[i, j]
+            text_color = SURFACE if share > 0.55 else INK
             ax.text(
                 j + 0.5,
-                i + 0.38,
-                f"{count}",
+                i + 0.4,
+                f"{cm[i, j]:,}",
                 ha="center",
                 va="center",
-                fontsize=20,
+                fontsize=18,
                 fontweight="bold",
                 color=text_color,
             )
-            ax.text(
-                j + 0.5,
-                i + 0.65,
-                f"({pct:.1f}%)",
-                ha="center",
-                va="center",
-                fontsize=10,
-                color=text_color,
-            )
+            ax.text(j + 0.5, i + 0.66, f"{share:.1%} of row", ha="center", va="center", fontsize=8.5, color=text_color)
 
-    ax.set_xlabel("Predicted", fontsize=11, labelpad=8)
-    ax.set_ylabel("Actual", fontsize=11, labelpad=8)
-    ax.set_xticklabels(["Negative (0)", "Positive (1)"], fontsize=10)
-    ax.set_yticklabels(["Negative (0)", "Positive (1)"], fontsize=10, rotation=0)
+    ax.set_xlabel("Predicted", color=INK_MUTED, fontsize=9, labelpad=6)
+    ax.set_ylabel("Actual", color=INK_MUTED, fontsize=9, labelpad=6)
+    ax.set_xticklabels(["Negative (0)", "Positive (1)"])
+    ax.set_yticklabels(["Negative (0)", "Positive (1)"], rotation=0)
     ax.tick_params(length=0)
 
-    # Metrics summary
     tn, fp, fn, tp = cm.ravel()
-    accuracy = (tp + tn) / (tp + tn + fp + fn)
+    total = max(1, tn + fp + fn + tp)
     precision = tp / (tp + fp) if (tp + fp) > 0 else 0
     recall = tp / (tp + fn) if (tp + fn) > 0 else 0
     f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0
-
+    rate_lines = f"Positives  {(tp + fn) / total:.1%} of rows"
+    if reference_positive_rate is not None:
+        rate_lines += f"\n           {reference_positive_rate:.1%} on {threshold_source or 'reference'}"
     metrics_text = (
-        f"Accuracy:  {accuracy:.4f}\n"
-        f"Precision: {precision:.4f}\n"
-        f"Recall:    {recall:.4f}\n"
-        f"F1 Score:  {f1:.4f}\n"
-        f"Threshold: {threshold}"
+        f"Threshold  {_operating_point_label(threshold, threshold_source)}\n"
+        f"Accuracy   {(tp + tn) / total:.4f}\n"
+        f"Precision  {precision:.4f}\n"
+        f"Recall     {recall:.4f}\n"
+        f"F1 score   {f1:.4f}\n"
+        f"{rate_lines}"
     )
-    props = dict(boxstyle="round,pad=0.4", facecolor="white", edgecolor="lightgray", alpha=0.9)
-    ax.text(
-        1.02,
-        0.5,
-        metrics_text,
-        transform=ax.transAxes,
-        fontsize=9,
-        verticalalignment="center",
-        horizontalalignment="left",
-        bbox=props,
-        family="monospace",
-    )
-
-    # Title
-    title = "Confusion Matrix"
-    if model_name:
-        title = f"{model_name} — Confusion Matrix"
-    ax.set_title(title, fontsize=13, fontweight="bold", pad=12)
-
-    subtitle = _make_subtitle(task_id, extra_info)
-    if subtitle:
-        fig.text(0.42, 0.96, subtitle, ha="center", fontsize=9, color="gray", style="italic")
-
-    fig.tight_layout(rect=[0, 0, 0.82, 0.94])
-
+    side.text(0.0, 0.5, metrics_text, fontsize=8.5, va="center", ha="left", bbox=_BOX, family="monospace", color=INK)
     return fig
 
 
@@ -415,6 +611,8 @@ def plot_roc_curve(
     model_name: Optional[str] = None,
     task_id: Optional[str] = None,
     extra_info: Optional[dict] = None,
+    threshold: Optional[float] = None,
+    threshold_source: Optional[str] = None,
 ) -> Figure:
     """Plot ROC curve with AUC for binary classification.
 
@@ -424,85 +622,40 @@ def plot_roc_curve(
         model_name: Model class name for the title.
         task_id: Task ID hash for identification.
         extra_info: Dict of extra metadata to show.
+        threshold: Operating threshold to mark on the curve (chosen elsewhere, e.g. on
+            validation, so the plot does not pick it on the data it shows). ``None``: no marker.
+        threshold_source: Where ``threshold`` comes from, shown in its label.
     """
     y_true = np.array(y_true).astype(int)
-    y_scores = np.array(y_scores)
+    y_scores = np.array(y_scores, dtype=float)
 
-    fpr, tpr, thresholds = roc_curve(y_true, y_scores)
+    fpr, tpr, _ = roc_curve(y_true, y_scores)
     roc_auc = auc(fpr, tpr)
 
-    fig, ax = plt.subplots(figsize=(6, 5.5))
+    fig, header, (ax,) = _figure(1, panel_size=(5.4, 4.8))
+    _draw_header(header, "ROC curve", model_name, [_subtitle(task_id, extra_info)])
 
-    # ROC curve
-    ax.plot(
-        fpr,
-        tpr,
-        color=_TRAIN_COLOR,
-        linewidth=2.5,
-        label=f"ROC Curve (AUC = {roc_auc:.4f})",
-    )
+    ax.plot([0, 1], [0, 1], color=REFERENCE_COLOR, linestyle="--", linewidth=1, label="Random (AUC 0.5)")
+    ax.plot(fpr, tpr, color=MODEL_COLOR, label=f"Model (AUC {roc_auc:.4f})")
 
-    # Fill under curve
-    ax.fill_between(fpr, tpr, alpha=0.15, color=_TRAIN_COLOR)
+    if threshold is not None:
+        predicted = y_scores >= threshold
+        point_tpr = float(predicted[y_true == 1].mean()) if (y_true == 1).any() else 0.0
+        point_fpr = float(predicted[y_true == 0].mean()) if (y_true == 0).any() else 0.0
+        _annotate_point(
+            ax,
+            point_fpr,
+            point_tpr,
+            f"{_operating_point_label(threshold, threshold_source)}\nTPR {point_tpr:.3f}  ·  FPR {point_fpr:.3f}",
+        )
 
-    # Diagonal reference
-    ax.plot([0, 1], [0, 1], color="gray", linestyle="--", linewidth=1, label="Random (AUC = 0.5)")
-
-    # Find and mark optimal threshold (Youden's J)
-    j_scores = tpr - fpr
-    best_idx = np.argmax(j_scores)
-    best_threshold = thresholds[best_idx]
-    best_fpr = fpr[best_idx]
-    best_tpr = tpr[best_idx]
-
-    ax.plot(best_fpr, best_tpr, "o", color=_VAL_COLOR, markersize=10, zorder=5)
-    ax.annotate(
-        f"Best threshold: {best_threshold:.3f}\nTPR: {best_tpr:.3f}, FPR: {best_fpr:.3f}",
-        xy=(best_fpr, best_tpr),
-        xytext=(best_fpr + 0.15, best_tpr - 0.15),
-        fontsize=9,
-        color=_VAL_COLOR,
-        fontweight="bold",
-        arrowprops=dict(arrowstyle="->", color=_VAL_COLOR, lw=1.2),
-        bbox=dict(boxstyle="round,pad=0.3", facecolor="white", edgecolor="lightgray", alpha=0.9),
-    )
-
-    # Formatting
-    ax.set_xlabel("False Positive Rate", fontsize=11)
-    ax.set_ylabel("True Positive Rate", fontsize=11)
+    ax.set_xlabel("False positive rate", color=INK_MUTED, fontsize=9)
+    ax.set_ylabel("True positive rate", color=INK_MUTED, fontsize=9)
     ax.set_xlim([-0.02, 1.02])
     ax.set_ylim([-0.02, 1.02])
-    ax.legend(frameon=True, fancybox=True, fontsize=10, loc="lower right")
-    ax.tick_params(labelsize=9)
     ax.set_aspect("equal")
+    ax.legend(loc="lower right")
     _despine(ax)
-
-    # AUC box
-    auc_text = f"AUC = {roc_auc:.4f}"
-    ax.text(
-        0.97,
-        0.03,
-        auc_text,
-        transform=ax.transAxes,
-        fontsize=14,
-        fontweight="bold",
-        color=_TRAIN_COLOR,
-        ha="right",
-        va="bottom",
-    )
-
-    # Title
-    title = "ROC Curve"
-    if model_name:
-        title = f"{model_name} — ROC Curve"
-    ax.set_title(title, fontsize=13, fontweight="bold", pad=12)
-
-    subtitle = _make_subtitle(task_id, extra_info)
-    if subtitle:
-        fig.text(0.5, 0.96, subtitle, ha="center", fontsize=9, color="gray", style="italic")
-
-    fig.tight_layout(rect=[0, 0, 1, 0.94])
-
     return fig
 
 
@@ -513,6 +666,8 @@ def plot_precision_recall_curve(
     model_name: Optional[str] = None,
     task_id: Optional[str] = None,
     extra_info: Optional[dict] = None,
+    threshold: Optional[float] = None,
+    threshold_source: Optional[str] = None,
 ) -> Figure:
     """Plot Precision-Recall curve for binary classification.
 
@@ -522,85 +677,45 @@ def plot_precision_recall_curve(
         model_name: Model class name for the title.
         task_id: Task ID hash for identification.
         extra_info: Dict of extra metadata to show.
+        threshold: Operating threshold to mark on the curve (chosen elsewhere, e.g. on
+            validation). ``None``: no marker.
+        threshold_source: Where ``threshold`` comes from, shown in its label.
     """
     y_true = np.array(y_true).astype(int)
-    y_scores = np.array(y_scores)
+    y_scores = np.array(y_scores, dtype=float)
 
-    precision, recall, thresholds = precision_recall_curve(y_true, y_scores)
+    precision, recall, _ = precision_recall_curve(y_true, y_scores)
     ap = average_precision_score(y_true, y_scores)
+    positive_rate = y_true.sum() / len(y_true)
 
-    # Baseline = proportion of positives
-    baseline = y_true.sum() / len(y_true)
+    fig, header, (ax,) = _figure(1, panel_size=(5.4, 4.8))
+    _draw_header(header, "Precision-recall curve", model_name, [_subtitle(task_id, extra_info)])
 
-    fig, ax = plt.subplots(figsize=(6, 5.5))
-
-    # PR curve
-    ax.plot(
-        recall,
-        precision,
-        color=_TRAIN_COLOR,
-        linewidth=2.5,
-        label=f"PR Curve (AP = {ap:.4f})",
+    ax.axhline(
+        positive_rate,
+        color=REFERENCE_COLOR,
+        linestyle="--",
+        linewidth=1,
+        label=f"Random (positive rate {positive_rate:.3f})",
     )
+    ax.plot(recall, precision, color=MODEL_COLOR, label=f"Model (AP {ap:.4f})")
 
-    # Fill under curve
-    ax.fill_between(recall, precision, alpha=0.15, color=_TRAIN_COLOR)
+    if threshold is not None:
+        predicted = y_scores >= threshold
+        n_predicted = int(predicted.sum())
+        point_precision = float(y_true[predicted].mean()) if n_predicted else 1.0
+        point_recall = float(predicted[y_true == 1].mean()) if (y_true == 1).any() else 0.0
+        _annotate_point(
+            ax,
+            point_recall,
+            point_precision,
+            f"{_operating_point_label(threshold, threshold_source)}\nP {point_precision:.3f}  ·  R {point_recall:.3f}",
+        )
 
-    # Baseline reference
-    ax.axhline(baseline, color="gray", linestyle="--", linewidth=1, label=f"Baseline ({baseline:.3f})")
-
-    # Find and mark best F1 threshold
-    f1_scores = 2 * precision[:-1] * recall[:-1] / (precision[:-1] + recall[:-1] + 1e-10)
-    best_idx = np.argmax(f1_scores)
-    best_threshold = thresholds[best_idx]
-    best_precision = precision[best_idx]
-    best_recall = recall[best_idx]
-    best_f1 = f1_scores[best_idx]
-
-    ax.plot(best_recall, best_precision, "o", color=_VAL_COLOR, markersize=10, zorder=5)
-    ax.annotate(
-        f"Best F1: {best_f1:.3f}\nThreshold: {best_threshold:.3f}\nP: {best_precision:.3f}, R: {best_recall:.3f}",
-        xy=(best_recall, best_precision),
-        xytext=(best_recall - 0.25, best_precision - 0.18),
-        fontsize=9,
-        color=_VAL_COLOR,
-        fontweight="bold",
-        arrowprops=dict(arrowstyle="->", color=_VAL_COLOR, lw=1.2),
-        bbox=dict(boxstyle="round,pad=0.3", facecolor="white", edgecolor="lightgray", alpha=0.9),
-    )
-
-    # Formatting
-    ax.set_xlabel("Recall", fontsize=11)
-    ax.set_ylabel("Precision", fontsize=11)
+    ax.set_xlabel("Recall", color=INK_MUTED, fontsize=9)
+    ax.set_ylabel("Precision", color=INK_MUTED, fontsize=9)
     ax.set_xlim([-0.02, 1.02])
     ax.set_ylim([0, 1.05])
-    ax.legend(frameon=True, fancybox=True, fontsize=10, loc="upper right")
-    ax.tick_params(labelsize=9)
+    ax.legend(loc="lower left")
     _despine(ax)
-
-    # AP box
-    ax.text(
-        0.03,
-        0.03,
-        f"AP = {ap:.4f}",
-        transform=ax.transAxes,
-        fontsize=14,
-        fontweight="bold",
-        color=_TRAIN_COLOR,
-        ha="left",
-        va="bottom",
-    )
-
-    # Title
-    title = "Precision-Recall Curve"
-    if model_name:
-        title = f"{model_name} — Precision-Recall Curve"
-    ax.set_title(title, fontsize=13, fontweight="bold", pad=12)
-
-    subtitle = _make_subtitle(task_id, extra_info)
-    if subtitle:
-        fig.text(0.5, 0.96, subtitle, ha="center", fontsize=9, color="gray", style="italic")
-
-    fig.tight_layout(rect=[0, 0, 1, 0.94])
-
     return fig

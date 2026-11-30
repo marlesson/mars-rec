@@ -835,6 +835,17 @@ def visualize(model_dir, task_id, mode, output, trace, device):
 
         output = get_architecture_path(model_dir)
 
+    inputs = None
+    if trace:
+        # Trace with real rows of the run's split when its dataset is here
+        # (true array / metadata lengths); else a synthetic batch.
+        from mars_rec.export import ExportError, example_inputs
+
+        try:
+            inputs, _ = example_inputs(model_dir, project_config, index_mapping, batch_size=2, device=device)
+        except (ExportError, OSError, ValueError, KeyError):
+            inputs = None
+
     rendered = generate_architecture_diagram(
         model,
         project_config,
@@ -843,6 +854,7 @@ def visualize(model_dir, task_id, mode, output, trace, device):
         index_mapping=index_mapping,
         trace=trace,
         device=device,
+        example_inputs=inputs,
     )
     click.echo(f"SVG diagram saved to: {rendered}" + ("  (with forward-pass shape trace)" if trace else ""))
 

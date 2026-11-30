@@ -236,7 +236,12 @@ How it works:
 
 ## Architecture diagram: `mars-rec visualize`
 
-Every training run already writes `model/architecture.svg`. To regenerate or inspect it:
+Every training run already writes `model/architecture.svg`, tracing tensor shapes with two
+training rows. The diagram draws every module (an unrecognised one under "Other modules") and
+ends at the `forward()` output, so a score computed in `forward()` (a dot product) is shown too.
+`mars-rec visualize` traces with rows of the run's validation split when its dataset is available,
+else with a synthetic batch, whose array inputs may not have the length the model expects. To
+regenerate or inspect it:
 
 ```bash
 mars-rec visualize --task-id <TASK_ID>                  # SVG, traced tensor shapes

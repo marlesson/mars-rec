@@ -22,6 +22,10 @@ Helpers for artifact paths, safe artifact loading, index mapping, logging, plots
     options:
       show_root_full_path: true
 
+::: mars_rec.utils.style
+    options:
+      show_root_full_path: true
+
 ::: mars_rec.utils.logging
     options:
       show_root_full_path: true

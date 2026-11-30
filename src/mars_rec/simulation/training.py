@@ -54,6 +54,7 @@ from typing import Type, Dict, Iterable, List, Optional, Tuple, Any
 import luigi
 import numpy as np
 import pandas as pd
+from sklearn.metrics import roc_curve
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -111,6 +112,7 @@ from mars_rec.model.contract import preserved_random_state, validate_model_contr
 from mars_rec.torch.data import NoAutoCollationDataLoader, FasterBatchSampler
 from mars_rec.torch.init import lecun_normal_init, he_init
 from mars_rec.torch.lightning_module import (
+    _LOGIT_LOSSES,
     EmbeddingRecommenderLightningModule,
     RecommenderLightningModule,
 )
@@ -173,6 +175,7 @@ from mars_rec.utils.plot import (
     plot_confusion_matrix,
     plot_roc_curve,
     plot_precision_recall_curve,
+    plot_ranking_metrics,
 )
 from mars_rec.utils.logging import banner, setup_logging
 from mars_rec.utils import checkpoint_sync
@@ -985,6 +988,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
                 index_mapping=self.index_mapping,
                 trace=True,
                 device=self.device,
+                example_inputs=self._diagram_inputs(),
             )
         except Exception:  # noqa: BLE001 — never let viz crash training
             logger.warning("Architecture diagram generation failed — continuing", exc_info=True)
@@ -1013,6 +1017,8 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
             model_name=model_name,
             task_id=self.task_id,
             extra_info=plot_meta,
+            monitor_metric=self.monitor_metric,
+            monitor_mode=self.monitor_mode,
         )
         history_fig.savefig(
             ensure_parent_dir(get_plot_history_path(self.task_dir)),
@@ -1047,6 +1053,21 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
             input_names=[c.name for c in self.project_config.input_columns],
         )
         logger.info("model contract OK: forward() signature, output shape for '%s', training step", self.loss_function)
+
+    def _diagram_inputs(self, n_rows: int = 2) -> Optional[List[Any]]:
+        """Inputs of the first ``n_rows`` training rows, to trace ``architecture.svg`` with.
+
+        Real rows give array, sequence and metadata inputs their true lengths,
+        which a synthetic batch can only guess. Random generators are restored,
+        so training is unchanged. ``None`` (synthetic batch) when it fails.
+        """
+        try:
+            with preserved_random_state():
+                inputs, _ = default_convert(self.train_dataset[list(range(min(n_rows, len(self.train_dataset))))])
+        except Exception as exc:  # noqa: BLE001 - a diagram never blocks training
+            logger.debug("Architecture diagram: no training rows to trace with (%s)", exc)
+            return None
+        return list(inputs) if isinstance(inputs, (list, tuple)) else [inputs]
 
     def get_sample_batch(self):
         """Return the inputs of the first training sample, used for ``summary.txt``."""
@@ -1245,6 +1266,8 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
             results["ranking_protocol"] = getattr(self, "_ranking_protocol", {})
         if hasattr(self, "_roc_auc_metrics"):
             results["roc_auc_metrics"] = self._roc_auc_metrics
+        if hasattr(self, "_classification_threshold"):
+            results["classification_threshold"] = self._classification_threshold
         return results
 
     def _save_eval_results(self, results: Dict[str, Any]) -> str:
@@ -1877,7 +1900,7 @@ class SupervisedModelTraining(TorchModelTraining):
         return self._cached_full_catalog_idx
 
     def _plot_metadata(self):
-        """Return metadata dict for plot annotations."""
+        """Return metadata dict for plot annotations (empty values are left out of the figures)."""
         return {
             "lr": self.learning_rate,
             "bs": self.batch_size,
@@ -1886,47 +1909,92 @@ class SupervisedModelTraining(TorchModelTraining):
             "loss": self.loss_function,
         }
 
+    def _save_figure(self, fig, name: str) -> None:
+        """Save ``fig`` as ``plots/<name>.png`` of :attr:`eval_output_dir` and close it."""
+        fig.savefig(ensure_parent_dir(get_eval_plot_path(self.eval_output_dir, name)), dpi=150, bbox_inches="tight")
+        plt.close(fig)
+
+    def _score_label(self) -> str:
+        """What a raw ``recommendation_score`` is for this loss, for axis labels."""
+        if self.loss_function in _LOGIT_LOSSES or self.loss_function == "ce":
+            return "Model score (logit)"
+        if self.loss_function in ("bce", "implicit_feedback_bce"):
+            return "Model score (probability)"
+        if self.loss_function == "nll":
+            return "Model score (log-probability)"
+        if self.loss_function in _EMBEDDING_LOSSES:
+            return "Model score (similarity)"
+        return "Model score"
+
     def _plot_scores(self, scores):
-        model_name = self.recommender_module_class.split(".")[-1]
         fig = plot_scores(
             scores,
-            model_name=model_name,
+            model_name=self.recommender_module_class.split(".")[-1],
+            task_id=self.task_id,
+            extra_info=self._plot_metadata(),
+            score_label=self._score_label(),
+        )
+        self._save_figure(fig, "scores")
+
+    def _plot_ranking_metrics(self, metrics: Dict[str, float], baseline: Dict[str, float]) -> None:
+        fig = plot_ranking_metrics(
+            metrics,
+            baseline,
+            model_name=self.recommender_module_class.split(".")[-1],
             task_id=self.task_id,
             extra_info=self._plot_metadata(),
         )
-        fig.savefig(
-            ensure_parent_dir(get_eval_plot_path(self.eval_output_dir, "scores")),
-            dpi=150,
-            bbox_inches="tight",
-        )
-        plt.close(fig)
+        if fig is not None:
+            self._save_figure(fig, "ranking_metrics")
+
+    def _row_probabilities(self, dataset: Dataset) -> Tuple[np.ndarray, np.ndarray]:
+        """Score every row of ``dataset``: ``(y_true, probabilities)`` as numpy arrays.
+
+        Logit losses go through a sigmoid; the result is clipped to [0, 1].
+        """
+        scores, targets = self._forward_dataset(dataset)
+        y_true = targets.numpy().reshape(-1)
+        y_scores = scores.numpy().reshape(-1)
+        if self.loss_function in _LOGIT_LOSSES or self.loss_function == "ce":
+            y_scores = 1 / (1 + np.exp(-y_scores))
+        return y_true, np.clip(y_scores, 0.0, 1.0)
 
     def _get_test_row_scores(self) -> Tuple[np.ndarray, np.ndarray]:
-        """Run the model on the test dataset to get one score per row.
+        """Run the model on the test dataset to get one probability per row.
 
         Returns (y_true, y_scores) as numpy arrays.
         """
-        scores, targets = self._forward_dataset(self.test_dataset)
-        y_true = targets.numpy().reshape(-1)
-        y_scores = scores.numpy().reshape(-1)
+        return self._row_probabilities(self.test_dataset)
 
-        # Only apply sigmoid if the loss function expects logits (model outputs raw logits)
-        logit_loss_functions = {
-            "bce_logits",
-            "bce_logits_smooth",
-            "ce",
-            "focal_loss",
-            "bpr",
-            "ranknet",
-            "lambdarank",
-        }
-        if self.loss_function in logit_loss_functions:
-            y_scores = 1 / (1 + np.exp(-y_scores))  # sigmoid for probabilities
+    def _validation_threshold(self) -> Tuple[float, str, Optional[float]]:
+        """Decision threshold for the test-set figures, chosen on the validation split.
 
-        # Clamp to [0, 1] for probability-based scores
-        y_scores = np.clip(y_scores, 0.0, 1.0)
-
-        return y_true, y_scores
+        Returns ``(threshold, source, validation positive rate)``. The threshold
+        maximises Youden's J (TPR - FPR) on validation, which does not depend on
+        the class balance, so the test figures never pick their own operating
+        point. Falls back to ``(0.5, "default", None)`` when the validation split
+        cannot be scored or is not binary with both classes. Scoring is seeded
+        with ``seed`` (reproducible threshold) and runs under
+        :func:`~mars_rec.model.contract.preserved_random_state`, so the test
+        evaluation that follows draws the same random numbers as without it.
+        """
+        try:
+            with preserved_random_state():
+                # Validation rows with sampled negatives draw them again on
+                # every read: seed the draw so the threshold is reproducible.
+                random.seed(self.seed)
+                np.random.seed(self.seed)
+                torch.manual_seed(self.seed)
+                y_val, p_val = self._row_probabilities(self.val_dataset)
+        except Exception as exc:  # noqa: BLE001 - a figure must never fail the run
+            logger.warning("Plots: could not score the validation split (%s); using threshold 0.5", exc)
+            return 0.5, "default", None
+        labels = set(np.unique(y_val).tolist())
+        if labels != {0, 1} and labels != {0.0, 1.0}:
+            return 0.5, "default", None
+        fpr, tpr, thresholds = roc_curve(y_val, p_val)
+        best = int(np.argmax(tpr - fpr))
+        return float(min(thresholds[best], 1.0)), "validation", float(np.mean(y_val))
 
     def _is_binary_classification(self) -> bool:
         """Check if the task is binary classification based on target values.
@@ -1943,61 +2011,43 @@ class SupervisedModelTraining(TorchModelTraining):
         return {0, 1}.issubset({int(v) for v in unique_vals})
 
     def _plot_classification_curves(self):
-        """Generate confusion matrix, ROC curve, and PR curve for binary classification."""
+        """Generate confusion matrix, ROC curve, and PR curve for binary classification.
+
+        All three use one operating threshold chosen on the validation split
+        (:meth:`_validation_threshold`); it is saved as ``classification_threshold``
+        in ``metrics.json``.
+        """
         if not self._is_binary_classification():
             return
 
+        threshold, source, val_positive_rate = self._validation_threshold()
         y_true, y_scores = self._get_test_row_scores()
 
         # Defensive guard: even if _is_binary_classification() passed at the
         # data-frame level, the actually-evaluated batches may collapse to a
         # single class (e.g. all positives). CM/ROC/PR are meaningless then.
         if len(np.unique(y_true)) < 2:
-            print(
-                "[plots] Skipping confusion-matrix/ROC/PR: only one class "
-                f"present in test y_true (unique={np.unique(y_true).tolist()})."
+            logger.info(
+                "Plots: skipping confusion-matrix/ROC/PR, only one class in the test labels (%s)",
+                np.unique(y_true).tolist(),
             )
             return
 
-        model_name = self.recommender_module_class.split(".")[-1]
-        meta = self._plot_metadata()
-        out_dir = self.eval_output_dir
-
-        # Confusion Matrix
-        fig = plot_confusion_matrix(
-            y_true,
-            y_scores,
-            threshold=0.5,
-            model_name=model_name,
+        self._classification_threshold = {"threshold": threshold, "source": source}
+        logger.info("Plots: operating threshold p >= %.4g (%s)", threshold, source)
+        common = dict(
+            model_name=self.recommender_module_class.split(".")[-1],
             task_id=self.task_id,
-            extra_info=meta,
+            extra_info=self._plot_metadata(),
+            threshold=threshold,
+            threshold_source=source,
         )
-        fig.savefig(ensure_parent_dir(get_eval_plot_path(out_dir, "confusion_matrix")), dpi=150, bbox_inches="tight")
-        plt.close(fig)
-
-        # ROC Curve
-        fig = plot_roc_curve(
-            y_true,
-            y_scores,
-            model_name=model_name,
-            task_id=self.task_id,
-            extra_info=meta,
+        self._save_figure(
+            plot_confusion_matrix(y_true, y_scores, reference_positive_rate=val_positive_rate, **common),
+            "confusion_matrix",
         )
-        fig.savefig(ensure_parent_dir(get_eval_plot_path(out_dir, "roc_curve")), dpi=150, bbox_inches="tight")
-        plt.close(fig)
-
-        # Precision-Recall Curve
-        fig = plot_precision_recall_curve(
-            y_true,
-            y_scores,
-            model_name=model_name,
-            task_id=self.task_id,
-            extra_info=meta,
-        )
-        fig.savefig(
-            ensure_parent_dir(get_eval_plot_path(out_dir, "precision_recall_curve")), dpi=150, bbox_inches="tight"
-        )
-        plt.close(fig)
+        self._save_figure(plot_roc_curve(y_true, y_scores, **common), "roc_curve")
+        self._save_figure(plot_precision_recall_curve(y_true, y_scores, **common), "precision_recall_curve")
 
     @property
     def _resolved_candidate_feature_lookup(self) -> Optional[Dict[str, Any]]:
@@ -2245,6 +2295,8 @@ class SupervisedModelTraining(TorchModelTraining):
         self._ranking_metrics = result.metrics
         self._ranking_baseline_metrics = result.baseline_metrics
         self._ranking_protocol = result.protocol
+        if result.metrics:
+            self._plot_ranking_metrics(result.metrics, result.baseline_metrics)
         if result.metrics:
             banner("Ranking metrics", logger=logger)
             logger.info("  %-20s %10s %10s", "metric", "model", "popularity")

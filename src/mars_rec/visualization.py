@@ -45,6 +45,19 @@ from mars_rec.meta_config import Column, IOType, ProjectConfig
 from mars_rec.utils.files import find_checkpoint, get_index_mapping_path, get_params
 from mars_rec.utils.serialization import load_checkpoint_state_dict, load_index_mapping
 from mars_rec.utils.reflection import load_attr
+from mars_rec.utils.style import (
+    BLUE,
+    GRAY,
+    GREEN,
+    INK,
+    INK_MUTED,
+    ORANGE,
+    PURPLE,
+    RED,
+    SURFACE,
+    SVG_FONT_FAMILY,
+    YELLOW,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -83,33 +96,34 @@ BLOCK_ROLES = {
     "other",
 }
 
-# Hex palette (no alpha; renderer applies opacity).
+# Hex palette (no alpha; renderer applies opacity). Every color is a slot of
+# the shared palette in mars_rec.utils.style, so the diagram matches the plots.
 ROLE_COLORS = {
     # features
-    "seq_id": "#4A90D9",
-    "user_cf": "#4A90D9",
-    "user_profile": "#3498DB",
-    "content": "#2ECC71",
-    "text": "#3498DB",
-    "target": "#E74C3C",
-    "goal": "#2ECC71",
-    "temporal": "#F39C12",
-    "scalar": "#95A5A6",
-    "categorical": "#4A90D9",
-    "session": "#9B59B6",
-    "tag": "#E67E22",
-    "other": "#95A5A6",
+    "seq_id": BLUE,
+    "user_cf": BLUE,
+    "user_profile": BLUE,
+    "content": GREEN,
+    "text": BLUE,
+    "target": RED,
+    "goal": GREEN,
+    "temporal": YELLOW,
+    "scalar": GRAY,
+    "categorical": BLUE,
+    "session": PURPLE,
+    "tag": ORANGE,
+    "other": GRAY,
     # blocks
-    "embedding": "#4A90D9",
-    "projection": "#7F8C8D",
-    "fusion": "#E8D44D",
-    "attention": "#4A90D9",
-    "rnn": "#4A90D9",
-    "conv": "#2ECC71",
-    "mlp": "#7F8C8D",
-    "gate": "#E8D44D",
-    "output": "#17A2B8",
-    "norm": "#BDC3C7",
+    "embedding": BLUE,
+    "projection": GRAY,
+    "fusion": YELLOW,
+    "attention": BLUE,
+    "rnn": BLUE,
+    "conv": GREEN,
+    "mlp": PURPLE,
+    "gate": YELLOW,
+    "output": ORANGE,
+    "norm": GRAY,
 }
 
 # Used by print_text_summary
@@ -311,6 +325,10 @@ def _infer_block_role(name: str, module: nn.Module) -> str:
         return "norm"
     if isinstance(module, (nn.GRU, nn.LSTM, nn.RNN)):
         return "rnn"
+    if isinstance(module, (nn.Sequential, nn.ModuleList, nn.ModuleDict)) and any(
+        isinstance(m, nn.Linear) for m in module.modules()
+    ):
+        return "mlp"  # e.g. a tower: Linear -> ReLU -> Dropout -> Linear
     return "other"
 
 
@@ -620,8 +638,13 @@ def trace_model_shapes(
     index_mapping: Optional[Dict[str, Any]],
     batch_size: int = 2,
     device: str = "cpu",
+    inputs: Optional[List[Any]] = None,
 ) -> Dict[str, Any]:
     """Run a forward pass and capture per-module input/output shapes.
+
+    ``inputs`` is a real batch (positional, like ``forward``); without it a
+    synthetic batch is built from the column types, which has to guess the
+    length of array inputs (training passes real rows).
 
     The synthetic batch is created on the device of the model's own
     parameters; ``device`` is only used for a model without parameters or
@@ -630,17 +653,20 @@ def trace_model_shapes(
     CUDA inputs would fail every trace.
 
     Returns ``{"shapes": {name: {"in": [...], "out": ...}}, "order": [...],
-    "error": str_or_None}``. On error, returns whatever was captured up to
+    "error": str_or_None, "output": shape of forward()'s result or None}``. On error, returns whatever was captured up to
     the failure point.
     """
     device = _module_device(model) or device
-    inputs = _build_synthetic_batch(
-        project_config,
-        index_mapping,
-        model=model,
-        batch_size=batch_size,
-        device=device,
-    )
+    if inputs is not None:
+        inputs = [x.to(device) if isinstance(x, torch.Tensor) else x for x in inputs]
+    else:
+        inputs = _build_synthetic_batch(
+            project_config,
+            index_mapping,
+            model=model,
+            batch_size=batch_size,
+            device=device,
+        )
 
     shapes: Dict[str, Dict[str, Any]] = {}
     order: List[str] = []
@@ -662,11 +688,12 @@ def trace_model_shapes(
         handles.append(m.register_forward_hook(make_hook(name)))
 
     error: Optional[str] = None
+    output_shape: Any = None
     was_training = model.training
     try:
         model.eval()
         with torch.no_grad():
-            model(*inputs)
+            output_shape = _shape_of(model(*inputs))
     except Exception as e:
         error = f"{type(e).__name__}: {e}"
         logger.warning("Forward-pass tracing failed partway: %s", error)
@@ -679,7 +706,7 @@ def trace_model_shapes(
         if was_training:
             model.train()
 
-    return {"shapes": shapes, "order": order, "error": error}
+    return {"shapes": shapes, "order": order, "error": error, "output": output_shape}
 
 
 def _apply_trace_to_blocks(
@@ -729,6 +756,9 @@ _BACKBONE_ORDER = [
     "rnn",
     "projection",
     "mlp",
+    "norm",
+    "gate",
+    "other",
     "output",
 ]
 
@@ -788,6 +818,19 @@ def extract_model_ir(
     blocks = _detect_blocks(model, block_role_overrides=block_roles)
     if trace is not None:
         _apply_trace_to_blocks(blocks, model, trace)
+    if not any(b.role == "output" for b in blocks):
+        # The score is often computed in forward() (a dot product, a sum)
+        # rather than by a module: draw it so the flow has an end.
+        output_shape = _fmt_shape(trace["output"]) if trace and trace.get("output") is not None else ""
+        blocks.append(
+            Block(
+                name="_forward_output",
+                label="forward() output",
+                role="output",
+                details=f"loss: {params.get('loss_function', '?')}",
+                shape_out=output_shape,
+            )
+        )
 
     edges = _build_edges(blocks)
     for target_block, source_feature, _gate_module in gated_residuals:
@@ -852,6 +895,7 @@ _ROLE_TITLES = {
     "output": "Output Head",
     "norm": "Normalization",
     "gate": "Gates",
+    "other": "Other modules",
 }
 
 
@@ -894,13 +938,13 @@ def _pill(
     """Rounded pill for a feature group."""
     opacity_fill = 0.12 if disabled else 0.22
     opacity_stroke = 0.5 if disabled else 1.0
-    text_color = "#888" if disabled else "#222"
+    text_color = INK_MUTED if disabled else INK
     star = " ★" if starred else ""
     sub_text = ""
     if sub:
         sub_text = (
             f'<text x="{x + w / 2:.1f}" y="{y + h - 6:.1f}" text-anchor="middle" '
-            f'font-size="8.5" fill="#666" font-style="italic">{_esc(sub)}</text>'
+            f'font-size="8.5" fill="{INK_MUTED}" font-style="italic">{_esc(sub)}</text>'
         )
         label_y = y + h / 2 - 1
     else:
@@ -937,7 +981,7 @@ def _block_box(
     for i, line in enumerate(sub_lines):
         sub_svg += (
             f'<text x="{x + w / 2:.1f}" y="{y + 28 + i * 11:.1f}" '
-            f'text-anchor="middle" font-size="9" fill="#555">{_esc(line)}</text>'
+            f'text-anchor="middle" font-size="9" fill="{INK_MUTED}">{_esc(line)}</text>'
         )
     return (
         f"<g>"
@@ -945,7 +989,7 @@ def _block_box(
         f'fill="{color}" fill-opacity="{fill_strength}" '
         f'stroke="{color}" stroke-width="1.4"/>'
         f'<text x="{x + w / 2:.1f}" y="{y + 15:.1f}" text-anchor="middle" '
-        f'font-size="11" font-weight="700" fill="#222">{_esc(title_with_freeze)}</text>'
+        f'font-size="11" font-weight="700" fill="{INK}">{_esc(title_with_freeze)}</text>'
         f"{sub_svg}"
         f"</g>"
     )
@@ -958,17 +1002,17 @@ def _arrow(
     y2: float,
     label: str = "",
     kind: str = "solid",
-    color: str = "#666",
+    color: str = INK_MUTED,
 ) -> str:
     dash = ' stroke-dasharray="4,3"' if kind == "dashed" else ""
     if kind == "gated":
-        color = "#C4A800"
+        color = YELLOW
     label_svg = ""
     if label:
         mx = (x1 + x2) / 2 + 10
         my = (y1 + y2) / 2 + 3
         label_svg = (
-            f'<text x="{mx:.1f}" y="{my:.1f}" font-size="9" font-style="italic" fill="#666">{_esc(label)}</text>'
+            f'<text x="{mx:.1f}" y="{my:.1f}" font-size="9" font-style="italic" fill="{INK_MUTED}">{_esc(label)}</text>'
         )
     return (
         f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
@@ -996,7 +1040,7 @@ def _layout_feature_strip(
 
     fragments.append(
         f'<text x="{MARGIN_X}" y="{y_start + 14}" font-size="11" font-weight="700" '
-        f'fill="#333">Input Features ({sum(len(g.columns) for g in groups)} columns)</text>'
+        f'fill="{INK}">Input Features ({sum(len(g.columns) for g in groups)} columns)</text>'
     )
     y = y_start + PILL_BLOCK_TITLE_HEIGHT
 
@@ -1004,7 +1048,7 @@ def _layout_feature_strip(
     panel_h = rows * (PILL_HEIGHT + PILL_GAP_Y) + 16
     fragments.append(
         f'<rect x="{MARGIN_X - 4}" y="{y - 6}" width="{canvas_width - 2 * MARGIN_X + 8}" '
-        f'height="{panel_h:.1f}" rx="8" fill="#222" fill-opacity="0.03" stroke="#ddd"/>'
+        f'height="{panel_h:.1f}" rx="8" fill="{INK}" fill-opacity="0.03" stroke="{GRAY}" stroke-opacity="0.35"/>'
     )
 
     inner_x = MARGIN_X + 8
@@ -1016,7 +1060,7 @@ def _layout_feature_strip(
         col = i % PILL_MAX_PER_ROW
         x = inner_x + col * (pill_w + PILL_GAP_X)
         y_pill = y + row * (PILL_HEIGHT + PILL_GAP_Y) + 4
-        color = ROLE_COLORS.get(g.role, "#999")
+        color = ROLE_COLORS.get(g.role, GRAY)
         sub = g.shape if g.shape else None
         fragments.append(
             _pill(x, y_pill, pill_w, PILL_HEIGHT, g.label, color, starred=g.starred, disabled=g.disabled, sub=sub)
@@ -1048,11 +1092,11 @@ def _layout_backbone(
         if not members:
             continue
 
-        color = ROLE_COLORS.get(role, "#666")
+        color = ROLE_COLORS.get(role, GRAY)
         title = _ROLE_TITLES.get(role, role.title())
 
         fragments.append(
-            f'<text x="{MARGIN_X}" y="{y + 12}" font-size="10" font-weight="700" fill="{color}">{_esc(title)}</text>'
+            f'<text x="{MARGIN_X}" y="{y + 12}" font-size="10" font-weight="700" fill="{INK_MUTED}">{_esc(title)}</text>'
         )
         y += 18
 
@@ -1127,7 +1171,7 @@ def _connect_backbone(
         if b.name not in positions:
             continue
         p = positions[b.name]
-        fragments.append(_arrow(feature_anchor_x, feature_anchor_y, p.cx, p.top - 2, kind="dashed", color="#AAA"))
+        fragments.append(_arrow(feature_anchor_x, feature_anchor_y, p.cx, p.top - 2, kind="dashed", color=GRAY))
 
     for i in range(len(stages) - 1):
         _, prev_blocks = stages[i]
@@ -1163,15 +1207,15 @@ def _legend(
 ) -> Tuple[List[str], float]:
     fragments = []
     fragments.append(
-        f'<text x="{MARGIN_X}" y="{y_start + 14}" font-size="10" font-weight="700" fill="#333">Legend</text>'
+        f'<text x="{MARGIN_X}" y="{y_start + 14}" font-size="10" font-weight="700" fill="{INK}">Legend</text>'
     )
-    y = y_start + 20
+    y = y_start + 34
     x = MARGIN_X
     swatch_w = 14
     swatch_h = 12
     pad = 6
     for role in roles_used:
-        color = ROLE_COLORS.get(role, "#999")
+        color = ROLE_COLORS.get(role, GRAY)
         label = _ROLE_TITLES.get(role, role)
         text_w = len(label) * 6.5
         if x + swatch_w + 4 + text_w > canvas_width - MARGIN_X:
@@ -1181,12 +1225,14 @@ def _legend(
             f'<rect x="{x}" y="{y - swatch_h + 2}" width="{swatch_w}" height="{swatch_h}" '
             f'rx="2" fill="{color}" fill-opacity="0.35"/>'
         )
-        fragments.append(f'<text x="{x + swatch_w + 4}" y="{y + 1}" font-size="9" fill="#555">{_esc(label)}</text>')
+        fragments.append(
+            f'<text x="{x + swatch_w + 4}" y="{y + 1}" font-size="9" fill="{INK_MUTED}">{_esc(label)}</text>'
+        )
         x += swatch_w + 4 + text_w + pad * 2
 
     y += 18
     fragments.append(
-        f'<text x="{MARGIN_X}" y="{y}" font-size="9" fill="#666" font-style="italic">'
+        f'<text x="{MARGIN_X}" y="{y}" font-size="9" fill="{INK_MUTED}" font-style="italic">'
         f"★ = injected as gated residual / special path  ·  "
         f"❄ = frozen parameters  ·  "
         f"greyed pill = disabled by default</text>"
@@ -1205,13 +1251,10 @@ def render_svg_flow(ir: ModelIR, output_path: str) -> str:
     y = MARGIN_TOP
 
     fragments.append(
-        f'<text x="{CANVAS_WIDTH / 2}" y="{y + 22}" text-anchor="middle" '
-        f'font-size="18" font-weight="700" fill="#222">{_esc(ir.title)}</text>'
+        f'<text x="{MARGIN_X}" y="{y + 20}" '
+        f'font-size="17" font-weight="700" fill="{INK}">{_esc(ir.title)}  ·  Architecture</text>'
     )
-    fragments.append(
-        f'<text x="{CANVAS_WIDTH / 2}" y="{y + 42}" text-anchor="middle" '
-        f'font-size="10" fill="#666">{_esc(ir.subtitle)}</text>'
-    )
+    fragments.append(f'<text x="{MARGIN_X}" y="{y + 40}" font-size="11" fill="{INK_MUTED}">{_esc(ir.subtitle)}</text>')
     y += TITLE_HEIGHT
 
     feat_fragments, _feat_positions, y = _layout_feature_strip(
@@ -1246,7 +1289,7 @@ def render_svg_flow(ir: ModelIR, output_path: str) -> str:
         for ann in ir.annotations:
             fragments.append(
                 f'<text x="{MARGIN_X}" y="{y + 12}" font-size="9" font-style="italic" '
-                f'fill="#666">• {_esc(ann.anchor)}: {_esc(ann.text)}</text>'
+                f'fill="{INK_MUTED}">• {_esc(ann.anchor)}: {_esc(ann.text)}</text>'
             )
             y += 14
         y += 6
@@ -1269,17 +1312,18 @@ def render_svg_flow(ir: ModelIR, output_path: str) -> str:
     svg = (
         f'<?xml version="1.0" encoding="UTF-8"?>\n'
         f'<svg xmlns="http://www.w3.org/2000/svg" '
+        f'width="{CANVAS_WIDTH}" height="{total_height}" '
         f'viewBox="0 0 {CANVAS_WIDTH} {total_height}" '
         f'role="img" '
-        f'style="font-family: system-ui, -apple-system, sans-serif;">\n'
+        f'style="font-family: {SVG_FONT_FAMILY};">\n'
         f"  <title>{_esc(ir.title)} — architecture</title>\n"
         f"  <desc>{_esc(ir.subtitle)}</desc>\n"
         f"  <defs>\n"
         f'    <marker id="arrowhead" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">\n'
-        f'      <path d="M0,0 L8,3 L0,6" fill="#666"/>\n'
+        f'      <path d="M0,0 L8,3 L0,6" fill="{INK_MUTED}"/>\n'
         f"    </marker>\n"
         f"  </defs>\n"
-        f'  <rect width="100%" height="100%" fill="white"/>\n  ' + "\n  ".join(fragments) + "\n</svg>\n"
+        f'  <rect width="100%" height="100%" fill="{SURFACE}"/>\n  ' + "\n  ".join(fragments) + "\n</svg>\n"
     )
 
     os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
@@ -1477,12 +1521,15 @@ def generate_architecture_diagram(
     index_mapping: Optional[dict] = None,
     trace: bool = True,
     device: str = "cpu",
+    example_inputs: Optional[List[Any]] = None,
 ) -> str:
     """Generate ``architecture.svg`` and return its path.
 
     Called automatically during training (with ``trace=True`` default,
     requiring ``index_mapping``) and by ``mars-rec visualize``. Always
     writes a single SVG file with no external dependencies.
+    ``example_inputs`` (a real batch, as ``forward`` takes it) makes the trace
+    use true input shapes instead of a synthetic batch.
     """
     trace_data: Optional[dict] = None
     if trace:
@@ -1495,6 +1542,7 @@ def generate_architecture_diagram(
                     project_config,
                     index_mapping,
                     device=device,
+                    inputs=example_inputs,
                 )
                 if trace_data.get("error"):
                     logger.warning(
