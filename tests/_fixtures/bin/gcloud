@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Fake ``gcloud storage`` for tests: gs://<path> maps to $FAKE_GCS_ROOT/<path>.
+
+Implements the subcommands MARS-Rec uses (rsync, ls, rm, cp) and appends every
+call to $FAKE_GCLOUD_LOG, one JSON list per line.
+"""
+import json
+import os
+import shutil
+import sys
+
+args = sys.argv[1:]
+with open(os.environ["FAKE_GCLOUD_LOG"], "a") as log:
+    log.write(json.dumps(args) + "\n")
+
+
+def local(uri):
+    if uri.startswith("gs://"):
+        return os.path.join(os.environ["FAKE_GCS_ROOT"], uri[len("gs://") :].rstrip("/"))
+    return uri.rstrip("/")
+
+
+if args[:1] != ["storage"]:
+    sys.exit(f"fake gcloud: unsupported {args}")
+cmd, rest = args[1], [a for a in args[2:] if not a.startswith("-")]
+if cmd in ("rsync", "cp"):
+    src, dst = local(rest[0]), local(rest[1])
+    if not os.path.exists(src):
+        sys.exit(f"ERROR: {rest[0]} not found")
+    if cmd == "cp":  # `cp -r dir/ dst/` copies the directory under dst
+        dst = os.path.join(dst, os.path.basename(src))
+    shutil.copytree(src, dst, dirs_exist_ok=True)
+elif cmd == "ls":
+    if not os.path.isdir(local(rest[0])):
+        sys.exit(f"ERROR: One or more URLs matched no objects: {rest[0]}")
+elif cmd == "rm":
+    if not os.path.exists(local(rest[0])):
+        sys.exit(f"ERROR: {rest[0]} not found")
+    shutil.rmtree(local(rest[0]))
+else:
+    sys.exit(f"fake gcloud: unsupported {args}")

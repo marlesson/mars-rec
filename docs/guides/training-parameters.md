@@ -126,9 +126,15 @@ mars-rec run supervised --config run.toml --resume   # same command: "Resuming f
   and keeps its cache.
 
 A resumed run is not bit-identical to an uninterrupted one: the random draws (negative sampling,
-shuffling) after the restart differ. It only works where the run directory survives the failure: the
-same machine, a persistent disk or a shared file system. On Vertex AI the container writes to a local
-`/app/output` and uploads it only at the end, so a preempted Spot job restarts with an empty directory.
+shuffling) after the restart differ.
+
+By default the state lives only in the run directory, which is enough on the same machine or a
+persistent disk. When the next attempt runs on another machine with an empty disk, as with a preempted
+Spot VM, set `MARS_REC_CHECKPOINT_URI` to a `gs://` prefix (it uses the `gcloud` CLI) or a shared
+directory. The run is mirrored to `<uri>/<task_id>/` after every epoch, restored from there when no local
+`last.ckpt` exists, and deleted there when the run succeeds. Vertex AI's `AIP_CHECKPOINT_DIR` is used when
+`MARS_REC_CHECKPOINT_URI` is unset. The Docker entrypoint sets it up for you; see
+[Spot preemption](docker-vertex.md#spot-preemption-and-resume).
 
 ## Data split and sampling
 

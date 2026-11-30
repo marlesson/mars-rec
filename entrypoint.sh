@@ -14,7 +14,11 @@
 #      Used for offline-precomputed assets the data pipeline can't rebuild
 #      at run time (e.g. precomputed embeddings).
 #   4. Runs mars-rec CLI with the provided arguments.
-#   5. Uploads /app/output to AIP_MODEL_DIR (GCS) after training completes.
+#   5. Uploads /app/output to AIP_MODEL_DIR (GCS) after training, also when it fails
+#      (the exit code of mars-rec is kept).
+#   6. With AIP_MODEL_DIR on GCS, exports MARS_REC_CHECKPOINT_URI=<AIP_MODEL_DIR>/checkpoints
+#      so `run supervised --resume` mirrors its state there after every epoch and a
+#      restarted (e.g. preempted Spot) job resumes from it. See mars_rec.utils.checkpoint_sync.
 #
 # Environment variables:
 #   AIP_MODEL_DIR        — Set by Vertex AI to a GCS path (gs://...) where
@@ -31,6 +35,11 @@
 #   PROJECT_NAME         — Optional. Forces the dataset target subdir.
 #                          Defaults to auto-detect from --project.
 #                          (EXPERIMENT_NAME is accepted as a legacy alias.)
+#   MARS_REC_CHECKPOINT_URI — Optional. Where --resume runs mirror their state.
+#                          Defaults to <AIP_MODEL_DIR>/checkpoints for a GCS
+#                          AIP_MODEL_DIR (Vertex's own AIP_CHECKPOINT_DIR is
+#                          used by the code when set).
+#   CONTAINER_OUTPUT_PATH — Optional. Local output directory (default /app/output).
 # =============================================================================
 set -euo pipefail
 
@@ -39,12 +48,20 @@ set -euo pipefail
 #    Luigi caches, data pipeline files, and model artifacts go here.
 #    AIP_MODEL_DIR (GCS) is used only for the post-training upload.
 # -------------------------------------------------------------------------
-export OUTPUT_PATH="/app/output"
+export OUTPUT_PATH="${CONTAINER_OUTPUT_PATH:-/app/output}"
 mkdir -p "${OUTPUT_PATH}"
 
 echo "[entrypoint] OUTPUT_PATH=${OUTPUT_PATH}"
 if [[ -n "${AIP_MODEL_DIR:-}" ]] && [[ "${AIP_MODEL_DIR}" == gs://* ]]; then
     echo "[entrypoint] Artifacts will be uploaded to: ${AIP_MODEL_DIR}"
+    # Durable home for the state of --resume runs: the local disk does not
+    # survive a preemption, the job-level GCS directory does.
+    if [[ -z "${MARS_REC_CHECKPOINT_URI:-}" ]] && [[ -z "${AIP_CHECKPOINT_DIR:-}" ]]; then
+        export MARS_REC_CHECKPOINT_URI="${AIP_MODEL_DIR%/}/checkpoints"
+    fi
+fi
+if [[ -n "${MARS_REC_CHECKPOINT_URI:-${AIP_CHECKPOINT_DIR:-}}" ]]; then
+    echo "[entrypoint] Resume checkpoints (--resume): ${MARS_REC_CHECKPOINT_URI:-${AIP_CHECKPOINT_DIR:-}}"
 fi
 
 # -------------------------------------------------------------------------
@@ -152,13 +169,18 @@ fi
 # 6. Run mars-rec CLI
 # -------------------------------------------------------------------------
 echo "[entrypoint] Running: mars-rec $*"
+# `set -e` would exit here on failure and skip the upload below.
+set +e
 mars-rec "$@"
 EXIT_CODE=$?
+set -e
 
 # -------------------------------------------------------------------------
-# 7. Upload artifacts to GCS (if AIP_MODEL_DIR is a GCS path)
+# 7. Upload artifacts to GCS (if AIP_MODEL_DIR is a GCS path), also after a
+#    failed run: logs and partial outputs are what you need to debug it.
 # -------------------------------------------------------------------------
 if [[ -n "${AIP_MODEL_DIR:-}" ]] && [[ "${AIP_MODEL_DIR}" == gs://* ]]; then
+    echo "[entrypoint] mars-rec exited with ${EXIT_CODE}"
     echo "[entrypoint] Uploading artifacts from ${OUTPUT_PATH}/ to ${AIP_MODEL_DIR}/"
     gcloud storage cp -r "${OUTPUT_PATH}/" "${AIP_MODEL_DIR}/"
     echo "[entrypoint] Upload complete."

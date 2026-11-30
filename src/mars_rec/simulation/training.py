@@ -172,6 +172,7 @@ from mars_rec.utils.plot import (
     plot_precision_recall_curve,
 )
 from mars_rec.utils.logging import banner, setup_logging
+from mars_rec.utils import checkpoint_sync
 from mars_rec.utils.reflection import load_attr
 from mars_rec.utils.serialization import load_checkpoint_state_dict, load_index_mapping
 
@@ -695,6 +696,9 @@ class _BaseModelTraining(luigi.Task, metaclass=abc.ABCMeta):
 
     def run(self):
         os.makedirs(self.task_dir, exist_ok=True)
+        if getattr(self, "resume", False):
+            # Before before_run(): the restored run brings its own index_mapping.pkl.
+            self._restore_remote_state()
 
         self.seed_everything()
         self.before_run()
@@ -717,6 +721,8 @@ class _BaseModelTraining(luigi.Task, metaclass=abc.ABCMeta):
         last_checkpoint = get_last_checkpoint_path(self.task_dir)
         if os.path.exists(last_checkpoint):  # resume state of a run that is now complete
             os.remove(last_checkpoint)
+        if getattr(self, "resume", False):
+            self._forget_remote_state()
 
 
 class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
@@ -1355,18 +1361,18 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         ]
 
         if self.resume:
-            # model/last.ckpt after every epoch. Not ``save_last=True`` on the callback above:
-            # Lightning only refreshes "last" when a top-k checkpoint was saved, so it would go
-            # stale as soon as the monitored metric stops improving. Listed after it so the
-            # saved state includes the updated best score (Lightning keeps checkpoint
-            # callbacks in order, after the others such as EarlyStopping).
+            # model/last.ckpt after every epoch, mirrored to the checkpoint URI when one is set.
+            # Listed after the monitored checkpoint so the saved state includes the updated best
+            # score (Lightning keeps checkpoint callbacks in order, after the others such as
+            # EarlyStopping).
+            from mars_rec.torch.callbacks import LastEpochCheckpoint
+
+            remote = self._remote_run_uri()
             callbacks.append(
-                ModelCheckpoint(
+                LastEpochCheckpoint(
                     dirpath=get_model_dir(self.task_dir),
                     filename=os.path.splitext(os.path.basename(get_last_checkpoint_path(self.task_dir)))[0],
-                    enable_version_counter=False,
-                    save_top_k=1,
-                    monitor=None,
+                    on_saved=(lambda _path: checkpoint_sync.push(self.task_dir, remote)) if remote else None,
                 )
             )
 
@@ -1434,6 +1440,26 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
             epoch_df = epoch_df.drop(columns=["step"])
 
         epoch_df.to_csv(ensure_parent_dir(get_history_path(self.task_dir)), index=False)
+
+    def _remote_run_uri(self) -> Optional[str]:
+        """Where this run is mirrored with ``resume=True`` (see :mod:`mars_rec.utils.checkpoint_sync`), or ``None``."""
+        base = checkpoint_sync.checkpoint_uri() if self.resume else None
+        return checkpoint_sync.run_uri(base, self.task_id) if base else None
+
+    def _restore_remote_state(self) -> None:
+        """Fetch the mirrored run when this attempt has no local ``last.ckpt`` (e.g. a new VM after preemption)."""
+        remote = self._remote_run_uri()
+        if remote and not os.path.exists(get_last_checkpoint_path(self.task_dir)):
+            if checkpoint_sync.pull(remote, self.task_dir):
+                logger.info("Restored the run state from %s", remote)
+            else:
+                logger.info("No run state at %s yet", remote)
+
+    def _forget_remote_state(self) -> None:
+        """Delete the mirrored run once it succeeded: the state is only needed to resume."""
+        remote = self._remote_run_uri()
+        if remote:
+            checkpoint_sync.remove(remote)
 
     def _prepare_resume(self) -> Optional[str]:
         """Checkpoint to continue from (``resume=True`` and ``model/last.ckpt`` exists), else ``None``.

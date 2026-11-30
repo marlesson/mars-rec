@@ -30,6 +30,10 @@ Helpers for artifact paths, safe artifact loading, index mapping, logging, plots
     options:
       show_root_full_path: true
 
+::: mars_rec.utils.checkpoint_sync
+    options:
+      show_root_full_path: true
+
 
 ::: mars_rec.utils.download
     options:
