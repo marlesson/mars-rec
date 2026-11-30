@@ -91,6 +91,21 @@ def _write_run_config(config_path: str, task_cls) -> str:
     return path
 
 
+def _parse_seeds(seeds: str, args: Tuple[str]) -> list:
+    """Parse ``--seeds 1,2,3``; refuse duplicates and a ``--seed`` flag given alongside."""
+    if any(a == "--seed" or a.startswith("--seed=") for a in args):
+        raise click.UsageError("--seeds and --seed cannot be combined")
+    try:
+        values = [int(v) for v in seeds.split(",") if v.strip()]
+    except ValueError as e:
+        raise click.BadParameter(f"expected comma-separated integers, got {seeds!r}", param_hint="--seeds") from e
+    if not values:
+        raise click.BadParameter("no seed given", param_hint="--seeds")
+    if len(set(values)) != len(values):
+        raise click.BadParameter(f"duplicate seeds in {seeds!r}", param_hint="--seeds")
+    return values
+
+
 def _invalidate_supervised_cache(
     args: Tuple[str],
     module_path: str = "mars_rec.simulation.training",
@@ -142,24 +157,26 @@ def _load_run(run_dir):
     mtime = os.path.getmtime(params_path)
     timestamp = datetime.fromtimestamp(mtime)
 
-    # Load best metrics from last epoch of history
+    metadata_path = get_metadata_path(run_dir)
+    metadata = {}
+    if os.path.exists(metadata_path):
+        with open(metadata_path) as f:
+            metadata = json.load(f)
+
+    # Epoch metrics come from the *best* epoch (the checkpoint that was kept and
+    # evaluated), not the last one, which early stopping leaves `patience`
+    # epochs past it.
     best_metrics = {}
     if os.path.exists(history_path):
         import pandas as pd
 
         history = pd.read_csv(history_path)
         if len(history) > 0:
-            last = history.iloc[-1]
-            for col in history.columns:
-                if col != "epoch":
-                    best_metrics[col] = last[col]
-            best_metrics["total_epochs"] = int(last["epoch"]) + 1
+            best_metrics.update(_best_epoch_metrics(history, params, metadata.get("history", {})))
+            best_metrics["total_epochs"] = len(history)
 
-    # Load ranking metrics from metadata.json (computed post-training)
-    metadata_path = get_metadata_path(run_dir)
-    if os.path.exists(metadata_path):
-        with open(metadata_path) as f:
-            metadata = json.load(f)
+    # Ranking metrics from metadata.json (computed post-training)
+    if metadata:
         ranking = metadata.get("ranking_metrics", {})
         for k, v in ranking.items():
             best_metrics[k] = v
@@ -174,6 +191,24 @@ def _load_run(run_dir):
         "params": params,
         "best_metrics": best_metrics,
     }
+
+
+def _best_epoch_metrics(history, params: dict, history_summary: dict) -> dict:
+    """Per-epoch metrics of the best epoch.
+
+    Uses ``metadata.json``'s ``history.best_metrics`` when present. Otherwise
+    (older runs) picks the row of ``history.csv`` that is best for the run's
+    ``monitor_metric`` / ``monitor_mode`` (as ``ModelCheckpoint`` does), and
+    falls back to the last epoch when that column is missing.
+    """
+    if history_summary.get("best_metrics"):
+        return dict(history_summary["best_metrics"])
+    monitor = params.get("monitor_metric", "val_loss")
+    row = history.iloc[-1]
+    if monitor in history.columns and history[monitor].notna().any():
+        values = history[monitor]
+        row = history.loc[values.idxmax() if params.get("monitor_mode", "min") == "max" else values.idxmin()]
+    return {col: row[col] for col in history.columns if col != "epoch"}
 
 
 def _load_all_runs(project_filter=None):
@@ -240,8 +275,16 @@ def run():
         "command line override it. See mars_rec.run_config."
     ),
 )
+@click.option(
+    "--seeds",
+    default=None,
+    help=(
+        "Comma-separated seeds (e.g. 1,2,3): run the same configuration once per seed, one after the "
+        "other. Compare them with `mars-rec results --group-seeds`."
+    ),
+)
 @click.argument("args", nargs=-1, type=click.UNPROCESSED)
-def supervised(no_cache: bool, task_class: str, config_path: str, args: Tuple[str]):
+def supervised(no_cache: bool, task_class: str, config_path: str, seeds: str, args: Tuple[str]):
     """Run a supervised training task (default ``SupervisedModelTraining``).
 
     Dispatches the configured task through Luigi with ``--local-scheduler``.
@@ -249,19 +292,28 @@ def supervised(no_cache: bool, task_class: str, config_path: str, args: Tuple[st
     (e.g. ``--project examples.movielens.config.movielens
     --recommender-module-class ... --epochs 5``). With ``--config run.toml``
     the parameters come from the run file, and the flags override it.
+    ``--seeds 1,2,3`` runs the configuration once per seed (each seed is a
+    separate run with its own task id) and stops at the first failure.
     """
     if "." not in task_class:
         raise click.BadParameter(
             f"--task-class must be a fully-qualified Python path (`module.submodule.ClassName`), got {task_class!r}"
         )
     module_path, class_name = task_class.rsplit(".", 1)
+    seed_list = _parse_seeds(seeds, args) if seeds else [None]
     luigi_config_path = None
     if config_path:
         luigi_config_path = _write_run_config(config_path, _import_task_class(module_path, class_name))
     try:
-        if no_cache:
-            _invalidate_supervised_cache(args, module_path=module_path, class_name=class_name)
-        _run_luigi([module_path, class_name, *args], luigi_config_path=luigi_config_path)
+        for i, seed in enumerate(seed_list, 1):
+            run_args = (*args, "--seed", str(seed)) if seed is not None else tuple(args)
+            if seed is not None:
+                click.echo(f"=== seed {seed} ({i}/{len(seed_list)}) ===")
+            if no_cache:
+                _invalidate_supervised_cache(run_args, module_path=module_path, class_name=class_name)
+            _run_luigi([module_path, class_name, *run_args], luigi_config_path=luigi_config_path)
+        if len(seed_list) > 1:
+            click.echo(f"Finished {len(seed_list)} seeds. Compare them with: mars-rec results --group-seeds")
     finally:
         if luigi_config_path:
             os.remove(luigi_config_path)
@@ -326,8 +378,20 @@ def list_runs(project, limit):
 @click.option(
     "--params", multiple=True, help="Extra params to display as columns (e.g. --params learning_rate --params epochs)."
 )
-def results(project, metric, sort_by, limit, params):
-    """Compare results across training runs."""
+@click.option(
+    "--group-seeds",
+    is_flag=True,
+    default=False,
+    help="Aggregate runs whose parameters differ only in `seed`: mean ± std per metric and the number of seeds.",
+)
+def results(project, metric, sort_by, limit, params, group_seeds):
+    """Compare results across training runs.
+
+    Epoch metrics (``loss``, ``val_loss``, …) are those of the best epoch, the
+    checkpoint that was kept. With ``--group-seeds`` runs that differ only in
+    ``seed`` are averaged into one row (``mean ± std``, ``n_seeds``); sorting
+    uses the mean.
+    """
     import pandas as pd
 
     runs = _load_all_runs(project_filter=project)
@@ -373,12 +437,18 @@ def results(project, metric, sort_by, limit, params):
                 row[k] = v
 
         row["task_id"] = run["task_id"]
+        row["_group"] = json.dumps({k: v for k, v in p.items() if k != "seed"}, sort_keys=True, default=str)
+        row["_seed"] = p.get("seed")
         rows.append(row)
 
     df = pd.DataFrame(rows)
+    if group_seeds:
+        df = _group_seeds(df)
+    df = df.drop(columns=[c for c in ("_group", "_seed") if c in df.columns])
 
     if sort_by and sort_by in df.columns:
-        df = df.sort_values(sort_by, ascending=True).reset_index(drop=True)
+        key = (lambda col: col.map(_sort_value)) if group_seeds else None
+        df = df.sort_values(sort_by, ascending=True, key=key).reset_index(drop=True)
 
     df = df.head(limit)
     df.index = range(1, len(df) + 1)
@@ -386,7 +456,7 @@ def results(project, metric, sort_by, limit, params):
 
     # Separate into config cols and metric cols for display
     config_cols = ["date", "project", "model", "epochs", "lr", "batch_size", "loss_fn", "optimizer"]
-    config_cols += list(params)
+    config_cols += list(params) + (["n_seeds", "seeds"] if group_seeds else [])
     metric_cols = [c for c in df.columns if c not in config_cols and c != "task_id"]
 
     display_cols = [c for c in config_cols if c in df.columns] + metric_cols + ["task_id"]
@@ -395,8 +465,57 @@ def results(project, metric, sort_by, limit, params):
     pd.set_option("display.width", None)
     pd.set_option("display.max_colwidth", 30)
 
-    click.echo(df[display_cols].to_string())
-    click.echo(f"\nTotal: {len(df)} run(s)")
+    table = df[display_cols]
+    if group_seeds:  # pandas would print a _MeanStd as a plain float
+        table = table.map(lambda v: str(v) if isinstance(v, _MeanStd) else v)
+    click.echo(table.to_string())
+    if group_seeds:
+        click.echo(f"\nTotal: {len(df)} configuration(s), {int(df['n_seeds'].sum())} run(s)")
+    else:
+        click.echo(f"\nTotal: {len(df)} run(s)")
+
+
+class _MeanStd(float):
+    """A mean that prints as ``mean ± std`` and sorts as the mean."""
+
+    def __new__(cls, mean: float, std: float, digits: int = 6):
+        obj = super().__new__(cls, mean)
+        obj.std, obj.digits = std, digits
+        return obj
+
+    def __str__(self) -> str:
+        if self.std != self.std:  # NaN: a single seed
+            return f"{float(self):.{self.digits}g}"
+        return f"{float(self):.4f} ± {self.std:.4f}"
+
+    __repr__ = __str__
+
+
+def _sort_value(value):
+    return float(value) if isinstance(value, (int, float)) else float("inf")
+
+
+def _group_seeds(df):
+    """One row per configuration: numeric metrics as mean ± std over its seeds."""
+    import pandas as pd
+
+    fixed = {"date", "project", "model", "lr", "batch_size", "loss_fn", "optimizer", "task_id", "_group", "_seed"}
+    grouped = []
+    for _, group in df.groupby("_group", sort=False):
+        row = group.iloc[0].to_dict()  # newest run first (runs are sorted by date)
+        row["n_seeds"] = len(group)
+        row["seeds"] = ",".join(str(s) for s in sorted(group["_seed"].dropna().tolist()))
+        row["task_id"] = group["task_id"].iloc[0] + (f" (+{len(group) - 1})" if len(group) > 1 else "")
+        for col in group.columns:
+            if col in fixed:
+                continue
+            values = pd.to_numeric(group[col], errors="coerce")
+            if values.notna().all() and group[col].map(lambda v: isinstance(v, (int, float))).all():
+                if values.nunique() == 1:  # same on every seed (e.g. epochs without early stopping)
+                    continue
+                row[col] = _MeanStd(values.mean(), values.std(ddof=1) if len(values) > 1 else float("nan"))
+        grouped.append(row)
+    return pd.DataFrame(grouped, dtype=object)  # object dtype keeps the _MeanStd values (float64 drops std)
 
 
 @cli.command("predict")

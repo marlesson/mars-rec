@@ -65,7 +65,7 @@ need nothing extra. `examples/synthetic/run.toml` is a complete example.
 | `recommender_extra_params` | `{}` | Keyword arguments for the model constructor |
 | `observation` | `""` | Free-form note. It is part of the hash, so changing it forces a new run |
 | `load_index_mapping_path` | `None` | Task directory of a previous run whose `index_mapping.pkl` should be reused |
-| `seed` | `42` | Random seed (also sets `PYTHONHASHSEED`) |
+| `seed` | `42` | Random seed (also sets `PYTHONHASHSEED`). `mars-rec run supervised --seeds 1,2,3` runs one run per seed. See [Several seeds](inference-evaluation.md#several-seeds) |
 
 ## Optimisation
 
