@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from typing import Callable, Optional
+from typing import Any, Callable, Dict, Optional
 
 import pytorch_lightning as pl
 from pytorch_lightning.callbacks import ModelCheckpoint
@@ -125,4 +125,45 @@ class LastEpochCheckpoint(ModelCheckpoint):
         self._report_if_saved(trainer)
 
 
-__all__ = ["DynamicNegativeMiningCallback", "LastEpochCheckpoint", "NegativeSamplerEpochCallback"]
+class RankingValidationCallback(pl.Callback):
+    """Log top-k ranking metrics of the validation split at the end of every validation epoch.
+
+    ``evaluate(model) -> {"ndcg@10": ..., ...}`` ranks the validation
+    queries with the current model (see
+    ``SupervisedModelTraining._validation_ranking_metrics``). Each metric is
+    logged as ``val_<name>`` before ``EarlyStopping`` / ``ModelCheckpoint``
+    read the monitored value, so they can select epochs by ranking quality
+    instead of the pointwise ``val_loss``.
+
+    Runs under ``torch.no_grad`` with every random generator restored, so
+    training draws the same numbers as without it. Skipped during the
+    sanity check.
+    """
+
+    def __init__(self, evaluate: Callable[[Any], Dict[str, float]]) -> None:
+        self._evaluate = evaluate
+
+    def on_validation_epoch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
+        if trainer.sanity_checking:
+            return
+        import torch
+
+        from mars_rec.model.contract import preserved_random_state
+
+        model = getattr(pl_module, "module", pl_module)
+        was_training = model.training
+        try:
+            with preserved_random_state(), torch.no_grad():
+                metrics = self._evaluate(model)
+        finally:
+            model.train(was_training)
+        for name, value in metrics.items():
+            pl_module.log(f"val_{name}", float(value), on_step=False, on_epoch=True, prog_bar=name == "ndcg@10")
+
+
+__all__ = [
+    "DynamicNegativeMiningCallback",
+    "LastEpochCheckpoint",
+    "NegativeSamplerEpochCallback",
+    "RankingValidationCallback",
+]
