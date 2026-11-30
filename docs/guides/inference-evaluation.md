@@ -23,6 +23,37 @@ mars-rec results --params dropout --params n_factors    # also searches recommen
 2  2026-05-16 12:55  lastfm               LastFMSASRec       5       0.001  256         bce_logits  0.582535             0.675994
 ```
 
+Epoch metrics (`loss`, `val_loss`, …) are those of the **best** epoch, the checkpoint that was kept and
+evaluated, according to the run's `monitor_metric` and `monitor_mode`. With early stopping, the last epoch
+comes `early_stopping_patience` epochs after it.
+
+### Several seeds
+
+One run shows one draw of the random seed, so a small difference between two configurations can be noise.
+Run each configuration with several seeds and compare the means:
+
+```bash
+mars-rec run supervised --config run.toml --seeds 1,2,3
+mars-rec run supervised --config run.toml --seeds 1,2,3 --learning-rate 0.05
+
+mars-rec results --group-seeds --metric val_loss --metric ndcg@10 --sort-by ndcg@10
+```
+
+```text
+   project    model        epochs  lr    n_seeds  seeds  val_loss         ndcg@10          task_id
+1  synthetic  SyntheticMF  3       0.05  3        1,2,3  0.6627 ± 0.0010  0.1722 ± 0.0379  SupervisedModelTraining____256____937be14ba1 (+2)
+2  synthetic  SyntheticMF  3       0.01  3        1,2,3  0.6036 ± 0.0029  0.2307 ± 0.0054  SupervisedModelTraining____256____f3c0d938ba (+2)
+```
+
+(The synthetic example with `--epochs 3`; some columns are omitted here.) The higher learning rate is
+both worse and far less stable: its `ndcg@10` varies seven times more from seed to seed.
+
+`--seeds` runs the configuration once per seed, one after the other, and stops at the first failure.
+Each seed is a separate run with its own `task_id`, so finished seeds are cached. It cannot be combined
+with `--seed`. `--group-seeds` merges runs whose parameters differ only in `seed` into one row: mean ±
+sample standard deviation over the seeds, `n_seeds`, and the task id of the newest run (`+N` others).
+Sorting uses the mean.
+
 ## Batch prediction: `mars-rec predict`
 
 [`run_inference`][mars_rec.inference.run_inference] loads `params.json`, `model/weights.ckpt` and
