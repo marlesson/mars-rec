@@ -350,6 +350,9 @@ class TestRunEvaluateOriginalSplits:
         results = run_evaluate(
             str(trained_run.task_dir), eval_split="test", ranking_metrics=False, output_dir=str(tmp_path)
         )
+        # No ranking, but the confusion-matrix / ROC / PR figures still ran with their threshold.
+        threshold = results.pop("classification_threshold")
+        assert threshold["source"] == "validation"
         assert results == {
             "ranking_metrics": {},
             "ranking_baseline": {},
