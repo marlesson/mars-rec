@@ -725,6 +725,12 @@ class _BaseModelTraining(luigi.Task, metaclass=abc.ABCMeta):
             self._forget_remote_state()
 
 
+#: Parameters added after 0.2.0. While at their default value they are left out of the
+#: task id (see ``TorchModelTraining.to_str_params``), so adding them did not change the
+#: task id, and therefore the cache, of any existing run.
+_ID_NEUTRAL_AT_DEFAULT = ("accumulate_grad_batches", "torch_compile", "torch_compile_params")
+
+
 class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
     """Internal base: PyTorch / Lightning training loop on top of the data plumbing.
 
@@ -768,6 +774,12 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
     # Empty string = auto: ``"16-mixed"`` on CUDA, ``"32-true"`` elsewhere.
     # T4/L4/A100 all benefit from FP16 mixed; bf16 only on Ampere+.
     precision: str = luigi.Parameter(default="")
+    # Gradient accumulation: one optimizer step every N batches (effective batch = N × batch_size).
+    accumulate_grad_batches: int = luigi.IntParameter(default=1)
+    # torch.compile the model's forward for training. ``torch_compile_params`` is forwarded to
+    # torch.compile (e.g. {"mode": "reduce-overhead"} or {"backend": "aot_eager"}).
+    torch_compile: bool = luigi.BoolParameter(default=False)
+    torch_compile_params: dict = luigi.DictParameter(default={})
     # Resumable training. Not part of the task id: a resumed run is the same run.
     resume: bool = luigi.BoolParameter(
         default=False,
@@ -942,7 +954,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         except Exception:  # noqa: BLE001 — never let viz crash training
             logger.warning("Architecture diagram generation failed — continuing", exc_info=True)
 
-        lit_module = self.create_lightning_module(module)
+        lit_module = self.create_lightning_module(self._compile_for_training(module))
         log_steps = max(1, min(50, len(train_loader)))
         # Before create_trainer: the CSVLogger deletes an existing metrics.csv.
         resume_checkpoint = self._prepare_resume()
@@ -1292,6 +1304,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
             log_every_n_steps=log_every_n_steps,
             num_sanity_val_steps=0,
             precision=self._resolve_precision(),
+            accumulate_grad_batches=self.accumulate_grad_batches,
         )
 
         if self.gradient_norm_clipping:
@@ -1460,6 +1473,33 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         remote = self._remote_run_uri()
         if remote:
             checkpoint_sync.remove(remote)
+
+    def to_str_params(self, only_significant: bool = False, only_public: bool = False) -> Dict[str, str]:
+        """Luigi's parameter serialisation, minus :data:`_ID_NEUTRAL_AT_DEFAULT` parameters at their default.
+
+        Luigi builds the task id from ``to_str_params(only_significant=True)``. Without
+        this, every new parameter would change the id of every existing run.
+        """
+        params = super().to_str_params(only_significant=only_significant, only_public=only_public)
+        if only_significant:
+            declared = dict(self.get_params())
+            for name in _ID_NEUTRAL_AT_DEFAULT:
+                if name in params and params[name] == declared[name].serialize(declared[name]._default):
+                    del params[name]
+        return params
+
+    def _compile_for_training(self, module: nn.Module) -> nn.Module:
+        """``torch.compile`` the forward of ``module`` in place when ``torch_compile`` is set.
+
+        Compiles ``module.forward`` instead of wrapping the module: a compiled module
+        (``OptimizedModule``) prefixes every ``state_dict`` key with ``_orig_mod.``,
+        so its checkpoint would not load into the plain model at inference time.
+        """
+        if self.torch_compile:
+            params = dict(self.torch_compile_params or {})
+            logger.info("torch.compile(forward, %s)", ", ".join(f"{k}={v!r}" for k, v in params.items()) or "defaults")
+            module.forward = torch.compile(module.forward, **params)
+        return module
 
     def _prepare_resume(self) -> Optional[str]:
         """Checkpoint to continue from (``resume=True`` and ``model/last.ckpt`` exists), else ``None``.

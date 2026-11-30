@@ -87,6 +87,9 @@ need nothing extra. `examples/synthetic/run.toml` is a complete example.
 | `monitor_metric` | `val_loss` | Metric monitored for early stopping and checkpointing |
 | `monitor_mode` | `min` | `min` or `max` |
 | `precision` | `""` | Lightning precision (`32-true`, `16-mixed`, `bf16-mixed`). Empty means `16-mixed` on CUDA and `32-true` elsewhere |
+| `accumulate_grad_batches` | `1` | Optimizer step every N batches, for an effective batch of N × `batch_size` without the memory. Not part of the `task_id` while `1` |
+| `torch_compile` | `False` | `torch.compile` the model's `forward` for training. The checkpoint is the plain model's, so inference is unchanged. Not part of the `task_id` while `False` |
+| `torch_compile_params` | `{}` | Keyword arguments for `torch.compile`, e.g. `{"mode": "reduce-overhead"}` or `{"dynamic": true}` |
 | `resume` | `False` | Make the run resumable. See [Resuming a killed run](#resuming-a-killed-run). Not part of the `task_id` |
 | `train_sample_weights_provider` | `""` | `"module.path:func"` that returns per-row sampling weights for the train loader |
 
