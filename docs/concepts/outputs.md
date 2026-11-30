@@ -12,6 +12,7 @@ Every training run writes to `$OUTPUT_PATH/models/SupervisedModelTraining/result
 ├── metadata.json                    # Run summary: environment, history, test metrics, artifact list
 ├── model/                           # Everything inference needs — copy this folder to serve the model
 │   ├── weights.ckpt                 # PyTorch Lightning checkpoint (best epoch)
+│   ├── last.ckpt                    # Latest epoch, only while a --resume run is unfinished
 │   ├── index_mapping.pkl            # Categorical → index mapping
 │   ├── architecture.svg             # Model architecture diagram (traced shapes)
 │   └── summary.txt                  # Layer / parameter summary

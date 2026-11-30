@@ -137,6 +137,8 @@ from mars_rec.utils.files import (
     get_history_path,
     get_index_mapping_path,
     get_metadata_path,
+    get_last_checkpoint_path,
+    get_lightning_metrics_path,
     get_model_dir,
     get_params,
     get_params_path,
@@ -150,6 +152,7 @@ from mars_rec.utils.files import (
     get_test_set_predictions_path,
     get_success_marker_path,
     get_training_logs_dir,
+    LIGHTNING_LOGS_NAME,
     is_complete_run,
     list_artifacts,
     validate_eval_name,
@@ -700,7 +703,10 @@ class _BaseModelTraining(luigi.Task, metaclass=abc.ABCMeta):
         try:
             self.train()
         except Exception:
-            shutil.rmtree(self.task_dir)
+            if getattr(self, "resume", False):
+                logger.error("Run failed; keeping %s so it can be resumed (resume=True)", self.task_dir)
+            else:
+                shutil.rmtree(self.task_dir)
             raise
         finally:
             gc.collect()
@@ -708,6 +714,9 @@ class _BaseModelTraining(luigi.Task, metaclass=abc.ABCMeta):
         # Last step: from now on Luigi (and ``complete()``) treat the run as done.
         with open(get_success_marker_path(self.task_dir), "w"):
             pass
+        last_checkpoint = get_last_checkpoint_path(self.task_dir)
+        if os.path.exists(last_checkpoint):  # resume state of a run that is now complete
+            os.remove(last_checkpoint)
 
 
 class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
@@ -753,6 +762,15 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
     # Empty string = auto: ``"16-mixed"`` on CUDA, ``"32-true"`` elsewhere.
     # T4/L4/A100 all benefit from FP16 mixed; bf16 only on Ampere+.
     precision: str = luigi.Parameter(default="")
+    # Resumable training. Not part of the task id: a resumed run is the same run.
+    resume: bool = luigi.BoolParameter(
+        default=False,
+        significant=False,
+        description=(
+            "Write model/last.ckpt every epoch and, when it exists (a previous attempt of this run was "
+            "killed), continue from it instead of starting over. Removed when the run succeeds."
+        ),
+    )
 
     # Cap on the ranking queries scored against the full catalog (and on the
     # ROC-AUC rows); ``None`` evaluates every query.
@@ -920,10 +938,14 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
 
         lit_module = self.create_lightning_module(module)
         log_steps = max(1, min(50, len(train_loader)))
+        # Before create_trainer: the CSVLogger deletes an existing metrics.csv.
+        resume_checkpoint = self._prepare_resume()
         trainer = self.create_trainer(log_every_n_steps=log_steps)
 
         try:
-            trainer.fit(lit_module, train_dataloaders=train_loader, val_dataloaders=val_loader)
+            trainer.fit(
+                lit_module, train_dataloaders=train_loader, val_dataloaders=val_loader, ckpt_path=resume_checkpoint
+            )
         except KeyboardInterrupt:
             logger.warning("Training interrupted by user — finalising current state.")
 
@@ -1332,6 +1354,22 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
             ),
         ]
 
+        if self.resume:
+            # model/last.ckpt after every epoch. Not ``save_last=True`` on the callback above:
+            # Lightning only refreshes "last" when a top-k checkpoint was saved, so it would go
+            # stale as soon as the monitored metric stops improving. Listed after it so the
+            # saved state includes the updated best score (Lightning keeps checkpoint
+            # callbacks in order, after the others such as EarlyStopping).
+            callbacks.append(
+                ModelCheckpoint(
+                    dirpath=get_model_dir(self.task_dir),
+                    filename=os.path.splitext(os.path.basename(get_last_checkpoint_path(self.task_dir)))[0],
+                    enable_version_counter=False,
+                    save_top_k=1,
+                    monitor=None,
+                )
+            )
+
         # Auto-inject the DNS callback when the project uses a dataset that
         # exposes ``set_model`` (DNS-style score-driven hard negatives).
         # Without this the sampler silently falls back to uniform random.
@@ -1345,7 +1383,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
 
     def _get_loggers(self):
         # CSVLogger is the source of ``history.csv`` and always runs.
-        loggers = [CSVLogger(save_dir=get_training_logs_dir(self.task_dir), name="lightning_logs", version="")]
+        loggers = [CSVLogger(save_dir=get_training_logs_dir(self.task_dir), name=LIGHTNING_LOGS_NAME, version="")]
         # TensorBoard logging is optional (``pip install "mars-rec[tensorboard]"``):
         # Lightning's TensorBoardLogger needs ``tensorboard`` or ``tensorboardX``.
         if _tensorboard_available():
@@ -1380,6 +1418,9 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
             return
 
         df = pd.read_csv(metrics_file)
+        resumed = getattr(self, "_resumed_metrics", None)
+        if resumed is not None:  # epochs logged before the run was interrupted
+            df = pd.concat([resumed, df], ignore_index=True)
 
         if "epoch" not in df.columns:
             return
@@ -1393,6 +1434,30 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
             epoch_df = epoch_df.drop(columns=["step"])
 
         epoch_df.to_csv(ensure_parent_dir(get_history_path(self.task_dir)), index=False)
+
+    def _prepare_resume(self) -> Optional[str]:
+        """Checkpoint to continue from (``resume=True`` and ``model/last.ckpt`` exists), else ``None``.
+
+        Keeps the ``metrics.csv`` rows of the epochs that checkpoint completed:
+        the Lightning ``CSVLogger`` deletes the file when it starts, and
+        :meth:`_convert_history_csv` adds them back so ``history.csv`` covers
+        the whole run.
+        """
+        self._resumed_metrics = None
+        if not self.resume:
+            return None
+        path = get_last_checkpoint_path(self.task_dir)
+        if not os.path.exists(path):
+            logger.info("resume=True: no %s yet, training from scratch", os.path.relpath(path, self.task_dir))
+            return None
+        last_epoch = int(torch.load(path, map_location="cpu", weights_only=True)["epoch"])
+        metrics_path = get_lightning_metrics_path(self.task_dir)
+        if os.path.exists(metrics_path):
+            metrics = pd.read_csv(metrics_path)
+            if "epoch" in metrics.columns:
+                self._resumed_metrics = metrics[metrics["epoch"] <= last_epoch]
+        logger.info("Resuming from %s: epochs 0-%d done", os.path.relpath(path, self.task_dir), last_epoch)
+        return path
 
     def get_trained_module(self) -> nn.Module:
         """Rebuild the model and load the best ``weights*.ckpt`` of this run, in eval mode.
