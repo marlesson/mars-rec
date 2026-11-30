@@ -84,8 +84,9 @@ need nothing extra. `examples/synthetic/run.toml` is a complete example.
 | `gradient_norm_clipping_type` | `2` | Norm type |
 | `early_stopping_patience` | `5` | Epochs without improvement before stopping |
 | `early_stopping_min_delta` | `0.001` | Minimum change that counts as an improvement |
-| `monitor_metric` | `val_loss` | Metric monitored for early stopping and checkpointing |
-| `monitor_mode` | `min` | `min` or `max` |
+| `monitor_metric` | `val_loss` | Metric monitored for early stopping and checkpointing. `val_<ranking metric>` (e.g. `val_ndcg@10`) ranks the validation split every epoch; see [Selecting epochs by ranking quality](../concepts/evaluation.md#selecting-epochs-by-ranking-quality) |
+| `monitor_mode` | `min` | `min` or `max`. Must be `max` for higher-is-better ranking metrics |
+| `val_ranking_sample_size` | `2000` | Validation queries ranked per epoch when `monitor_metric` is a ranking metric. Not part of the `task_id` while `2000` |
 | `precision` | `""` | Lightning precision (`32-true`, `16-mixed`, `bf16-mixed`). Empty means `16-mixed` on CUDA and `32-true` elsewhere |
 | `accumulate_grad_batches` | `1` | Optimizer step every N batches, for an effective batch of N × `batch_size` without the memory. Not part of the `task_id` while `1` |
 | `torch_compile` | `False` | Compile the model for training (`nn.Module.compile`). The checkpoint is the plain model's, so inference is unchanged. Not part of the `task_id` while `False` |

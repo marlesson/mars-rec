@@ -94,9 +94,12 @@ from mars_rec.data.dataset import (
     InteractionsDataset,
 )
 from mars_rec.evaluation import (
+    ACCURACY_METRICS,
     DEFAULT_KS,
     InteractionHistory,
+    RankingResult,
     build_ranking_queries,
+    ranking_metric_names,
     compute_roc_auc,
     evaluate_rankings,
     positive_mask,
@@ -739,6 +742,25 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         super().__init__(*args, **kwargs)
         if self.accumulate_grad_batches < 1:
             raise ValueError(f"accumulate_grad_batches must be >= 1, got {self.accumulate_grad_batches}")
+        metric = self.monitored_ranking_metric
+        if metric and metric.split("@")[0] in ACCURACY_METRICS and self.monitor_mode != "max":
+            raise ValueError(
+                f"monitor_metric={self.monitor_metric!r} is higher-is-better: set monitor_mode='max' "
+                f"(got {self.monitor_mode!r}, which would keep the worst epoch)"
+            )
+
+    @property
+    def monitored_ranking_metric(self) -> Optional[str]:
+        """The ranking metric named by ``monitor_metric`` (``val_ndcg@10`` → ``ndcg@10``), else ``None``.
+
+        Monitoring one turns on the per-epoch ranking evaluation of the
+        validation split (:meth:`_validation_ranking_metrics`).
+        """
+        name = self.monitor_metric
+        if not name.startswith("val_"):
+            return None
+        name = name[len("val_") :]
+        return name if name in ranking_metric_names(range(1, 101)) else None
 
     recommender_module_class: str = luigi.Parameter(
         description="Should be like mars_rec.model.base_model.LogisticRegression",
@@ -777,7 +799,15 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
     #: task id (see :meth:`to_str_params`), so adding them did not change the task id, and
     #: therefore the cache, of any existing run. A subclass that adds parameters extends it:
     #: ``_ID_NEUTRAL_AT_DEFAULT = SupervisedModelTraining._ID_NEUTRAL_AT_DEFAULT + ("my_param",)``.
-    _ID_NEUTRAL_AT_DEFAULT: Tuple[str, ...] = ("accumulate_grad_batches", "torch_compile", "torch_compile_params")
+    _ID_NEUTRAL_AT_DEFAULT: Tuple[str, ...] = (
+        "accumulate_grad_batches",
+        "torch_compile",
+        "torch_compile_params",
+        "val_ranking_sample_size",
+    )
+
+    # Ranking validation (``monitor_metric="val_ndcg@10"`` etc.): queries ranked per epoch.
+    val_ranking_sample_size: int = luigi.IntParameter(default=2000)
 
     # Gradient accumulation: one optimizer step every N batches (effective batch = N × batch_size).
     accumulate_grad_batches: int = luigi.IntParameter(default=1)
@@ -1405,6 +1435,11 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
             from mars_rec.torch.callbacks import DynamicNegativeMiningCallback
 
             callbacks.append(DynamicNegativeMiningCallback())
+        # Ranking metrics on the validation split every epoch, when monitored.
+        if self.monitored_ranking_metric:
+            from mars_rec.torch.callbacks import RankingValidationCallback
+
+            callbacks.append(RankingValidationCallback(self._validation_ranking_metrics))
         # Epoch-dependent samplers (curriculum) are told the epoch.
         if callable(getattr(train_dataset, "set_epoch", None)):
             from mars_rec.torch.callbacks import NegativeSamplerEpochCallback
@@ -1989,7 +2024,7 @@ class SupervisedModelTraining(TorchModelTraining):
             ob_df[self.project_config.hist_output_column_name] = 0
         return ob_df
 
-    def _ranking_context_columns(self) -> List[str]:
+    def _ranking_context_columns(self, frame: Optional[pd.DataFrame] = None) -> List[str]:
         """Input columns that define a ranking query's context (see :mod:`mars_rec.evaluation`).
 
         Every non-item input column, minus the ones rewritten per candidate
@@ -2005,16 +2040,20 @@ class SupervisedModelTraining(TorchModelTraining):
             if c.name != item_col and c.name not in item_dependent
         ]
         slate = self.project_config.available_items_column_name
-        if slate and slate in self.test_data_frame.columns:
+        if slate and slate in (self.test_data_frame if frame is None else frame).columns:
             columns.append(slate)
         return columns
 
-    def _ranking_history(self) -> InteractionHistory:
-        """Indexed train + validation interactions: seen items and popularity."""
+    def _ranking_history(self, include_validation: bool = True) -> InteractionHistory:
+        """Indexed interactions before the evaluated split: seen items and popularity.
+
+        Train + validation for the test split; train only for the validation split.
+        """
         cfg = self.project_config
         user_col, item_col, out_col = cfg.user_column.name, cfg.item_column.name, cfg.output_column.name
         frames = []
-        for path in (self.train_data_frame_path, self.val_data_frame_path):
+        paths = [self.train_data_frame_path] + ([self.val_data_frame_path] if include_validation else [])
+        for path in paths:
             header = pd.read_csv(path, nrows=0).columns
             frames.append(
                 pd.read_csv(path, usecols=[c for c in dict.fromkeys([user_col, item_col, out_col]) if c in header])
@@ -2059,12 +2098,14 @@ class SupervisedModelTraining(TorchModelTraining):
         return None, "full_catalog"
 
     def _score_ranking_queries(
-        self, query_rows: pd.DataFrame, provider: Optional[CandidateProvider]
+        self, query_rows: pd.DataFrame, provider: Optional[CandidateProvider], model: Optional[nn.Module] = None
     ) -> Tuple[List[torch.Tensor], List[np.ndarray]]:
-        """Score each query row against its candidates with the trained model."""
+        """Score each query row against its candidates (the trained model unless ``model`` is given)."""
         from mars_rec.inference import score_candidates_bce, score_candidates_ce, score_candidates_emb
 
-        model = self._get_cached_trained_module()
+        per_epoch = model is not None  # validation ranking: no progress bar every epoch
+        if model is None:
+            model = self._get_cached_trained_module()
         model.eval()
         common = dict(
             df_processed=query_rows,
@@ -2073,13 +2114,103 @@ class SupervisedModelTraining(TorchModelTraining):
             full_catalog=self._full_catalog_idx(),
             candidate_provider=provider,
             device=str(self.torch_device),
-            show_progress=len(query_rows) > 1,
+            show_progress=len(query_rows) > 1 and not per_epoch,
         )
         if self.loss_function in _EMBEDDING_LOSSES and hasattr(model, "get_target_emb"):
             return score_candidates_emb(model, **common)
         if not self.project_config.item_is_input:
             return score_candidates_ce(model, **common)
         return score_candidates_bce(model, embeddings_for_metadata=self.embeddings_for_metadata, **common)
+
+    def _prepare_ranking_queries(self, frame: pd.DataFrame, sample_size: Optional[int], split: str, cap_param: str):
+        """Queries of ``frame``, their indexed rows and the candidate pool (independent of the model)."""
+        cfg = self.project_config
+        relevant_col = cfg.output_column.name if not cfg.item_is_input else cfg.item_column.name
+        queries = build_ranking_queries(
+            frame,
+            user_column=cfg.user_column.name,
+            item_column=relevant_col,
+            output_column=cfg.output_column.name,
+            context_columns=self._ranking_context_columns(frame),
+        )
+        n_queries = len(queries)
+        queries = queries.sample(sample_size, seed=self.seed)
+        logger.info(
+            "Ranking queries (%s): %d (from %d positive / %d rows)%s",
+            split,
+            len(queries),
+            queries.n_positive_rows,
+            queries.n_rows,
+            f", sampled from {n_queries} ({cap_param})" if len(queries) < n_queries else "",
+        )
+        query_rows = self._fill_hist_columns(frame.iloc[queries.positions].reset_index(drop=True).copy())
+        provider, candidate_source = self._ranking_candidate_provider(query_rows)
+        if provider is None:
+            n_catalog = len(self._full_catalog_idx())
+            logger.info("  scoring %d queries × %d items (full catalog)", len(query_rows), n_catalog)
+            if len(query_rows) * n_catalog > 50_000_000:
+                logger.warning(
+                    "  %d (query, item) pairs to score — set %s to evaluate fewer queries",
+                    len(query_rows) * n_catalog,
+                    cap_param,
+                )
+        return queries, query_rows, provider, candidate_source
+
+    def _rank_frame(
+        self,
+        frame: pd.DataFrame,
+        history: InteractionHistory,
+        sample_size: Optional[int],
+        split: str,
+        cap_param: str,
+        model: Optional[nn.Module] = None,
+    ) -> Tuple[RankingResult, List[Any]]:
+        """Rank the candidates of every query of ``frame`` (:mod:`mars_rec.evaluation` protocol)."""
+        queries, query_rows, provider, candidate_source = self._prepare_ranking_queries(
+            frame, sample_size, split, cap_param
+        )
+        scores, candidates = self._score_ranking_queries(query_rows, provider, model)
+        result = evaluate_rankings(
+            queries,
+            scores,
+            candidates,
+            ks=DEFAULT_KS,
+            history=history,
+            n_catalog_items=len(self._full_catalog_idx()),
+            candidate_source=candidate_source,
+            seed=self.seed,
+        )
+        return result, scores
+
+    def _validation_ranking_metrics(self, model: nn.Module) -> Dict[str, float]:
+        """Ranking metrics of ``model`` on the validation split (per-epoch early stopping / checkpoints).
+
+        Same protocol as the test evaluation, with train interactions as the
+        seen items and ``val_ranking_sample_size`` queries. The queries and
+        candidates are built on the first call and reused every epoch.
+        """
+        if not hasattr(self, "_val_ranking_setup"):
+            if len(self.val_data_frame) == 0:
+                raise ValueError(f"monitor_metric={self.monitor_metric!r} needs a validation split (val_size > 0)")
+            self._val_ranking_setup = (
+                self._prepare_ranking_queries(
+                    self.val_data_frame, self.val_ranking_sample_size, "validation", "val_ranking_sample_size"
+                ),
+                self._ranking_history(include_validation=False),
+            )
+        (queries, query_rows, provider, candidate_source), history = self._val_ranking_setup
+        scores, candidates = self._score_ranking_queries(query_rows, provider, model)
+        result = evaluate_rankings(
+            queries,
+            scores,
+            candidates,
+            ks=DEFAULT_KS,
+            history=history,
+            n_catalog_items=len(self._full_catalog_idx()),
+            candidate_source=candidate_source,
+            seed=self.seed,
+        )
+        return result.metrics
 
     def _save_test_set_predictions(self) -> None:
         """Rank the catalog for every test query and save predictions (+ ranking metrics).
@@ -2095,51 +2226,8 @@ class SupervisedModelTraining(TorchModelTraining):
             logger.info("ranking_metrics=False: skipping the top-k ranking evaluation")
             return
 
-        cfg = self.project_config
-        test_df = self.test_data_frame
-        item_col = cfg.item_column.name
-        relevant_col = cfg.output_column.name if not cfg.item_is_input else item_col
-
-        queries = build_ranking_queries(
-            test_df,
-            user_column=cfg.user_column.name,
-            item_column=relevant_col,
-            output_column=cfg.output_column.name,
-            context_columns=self._ranking_context_columns(),
-        )
-        n_queries = len(queries)
-        queries = queries.sample(self.sample_size_eval, seed=self.seed)
-        logger.info(
-            "Ranking queries: %d (from %d positive / %d test rows)%s",
-            len(queries),
-            queries.n_positive_rows,
-            queries.n_rows,
-            f", sampled from {n_queries} (sample_size_eval)" if len(queries) < n_queries else "",
-        )
-
-        query_rows = self._fill_hist_columns(test_df.iloc[queries.positions].reset_index(drop=True).copy())
-        provider, candidate_source = self._ranking_candidate_provider(query_rows)
-        if provider is None:
-            n_pairs = len(query_rows) * len(self._full_catalog_idx())
-            logger.info(
-                "  scoring %d queries × %d items (full catalog)", len(query_rows), len(self._full_catalog_idx())
-            )
-            if n_pairs > 50_000_000:
-                logger.warning(
-                    "  %d (query, item) pairs to score — set sample_size_eval to evaluate fewer queries", n_pairs
-                )
-        scores, candidates = self._score_ranking_queries(query_rows, provider)
-
-        history = self._ranking_history()
-        result = evaluate_rankings(
-            queries,
-            scores,
-            candidates,
-            ks=DEFAULT_KS,
-            history=history,
-            n_catalog_items=len(self._full_catalog_idx()),
-            candidate_source=candidate_source,
-            seed=self.seed,
+        result, scores = self._rank_frame(
+            self.test_data_frame, self._ranking_history(), self.sample_size_eval, "test", "sample_size_eval"
         )
         if result.protocol["n_relevant_seen_dropped"]:
             logger.info(
@@ -2170,7 +2258,8 @@ class SupervisedModelTraining(TorchModelTraining):
             for metric_name, value in self._roc_auc_metrics.items():
                 logger.info("  %-20s %.4f", metric_name, value)
 
-        rev_items = self.reverse_index_mapping[item_col]
+        cfg = self.project_config
+        rev_items = self.reverse_index_mapping[cfg.item_column.name]
         rev_users = self.reverse_index_mapping[cfg.user_column.name]
         predictions = pd.DataFrame(
             {

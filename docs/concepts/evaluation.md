@@ -104,5 +104,24 @@ The `metrics` list used during training (`ndcg@10`, `top_10_accuracy`, … from
 monitoring and early stopping. It is a different measurement from the offline ranking evaluation
 above and is not comparable to it.
 
+## Selecting epochs by ranking quality
+
+By default the best epoch (the checkpoint that is kept) and early stopping follow `val_loss`. With
+sampled negatives, `val_loss` scores "positive vs. sampled or explicit negative" row by row. It can
+disagree with ranking quality, so the run may keep the wrong epoch.
+
+Monitor a ranking metric of the validation split instead:
+
+```bash
+mars-rec run supervised ... --monitor-metric val_ndcg@10 --monitor-mode max
+```
+
+Any metric above works with the `val_` prefix (`val_recall@20`, `val_coverage@10`, ...). Every epoch,
+the validation split is ranked with this page's protocol, using the current model and
+`val_ranking_sample_size` queries (default 2000). The seen items to exclude are the training interactions.
+Every metric is logged to `history.csv` as `val_<name>`. The queries and candidates are built once, and
+the evaluation restores every random generator, so training itself is unchanged. Higher-is-better
+metrics require `--monitor-mode max`; the default `min` would keep the worst epoch and is rejected.
+
 [sampled]: https://research.google/pubs/on-sampled-metrics-for-item-recommendation/
 [beyond]: https://research.ucc.ie/en/publications/diversity-serendipity-novelty-and-coverage-a-survey-and-empirical/
