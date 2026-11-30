@@ -87,6 +87,7 @@ need nothing extra. `examples/synthetic/run.toml` is a complete example.
 | `monitor_metric` | `val_loss` | Metric monitored for early stopping and checkpointing |
 | `monitor_mode` | `min` | `min` or `max` |
 | `precision` | `""` | Lightning precision (`32-true`, `16-mixed`, `bf16-mixed`). Empty means `16-mixed` on CUDA and `32-true` elsewhere |
+| `resume` | `False` | Make the run resumable. See [Resuming a killed run](#resuming-a-killed-run). Not part of the `task_id` |
 | `train_sample_weights_provider` | `""` | `"module.path:func"` that returns per-row sampling weights for the train loader |
 
 ### Loss functions
@@ -101,6 +102,33 @@ need nothing extra. `examples/synthetic/run.toml` is a complete example.
 | `dummy` | `DummyLoss` (for models that compute their own loss) |
 
 For the `forward()` output shape each loss expects, see [Models](../concepts/models.md#forward-output-shape).
+
+## Resuming a killed run
+
+A run that dies midway (machine restart, OOM killer, `kill -9`, preemption) is never marked as done, so
+running the same command again starts it over. With `--resume` it continues where it stopped instead:
+
+```bash
+mars-rec run supervised --config run.toml --resume   # first attempt, killed at epoch 7
+mars-rec run supervised --config run.toml --resume   # same command: "Resuming from model/last.ckpt: epochs 0-6 done"
+```
+
+- **While training,** `--resume` also writes `model/last.ckpt` after every epoch: model, optimizer,
+  LR scheduler, epoch counter and the early-stopping / best-checkpoint state. This costs one extra
+  checkpoint write per epoch, so it is off by default.
+- **On the next attempt,** if `model/last.ckpt` exists, training continues from the epoch after it.
+  `history.csv` still covers the whole run, and `weights.ckpt` stays the best epoch of the whole run.
+  Without the file it trains from scratch.
+- **When the run succeeds,** `last.ckpt` is deleted, so the artifacts are the same as without `--resume`.
+- **When a Python error fails the run,** the run directory is kept so it can be resumed. Without
+  `--resume` it is deleted, as before.
+- **The `task_id` does not change.** `resume` is not part of it, so the resumed run is the same run
+  and keeps its cache.
+
+A resumed run is not bit-identical to an uninterrupted one: the random draws (negative sampling,
+shuffling) after the restart differ. It only works where the run directory survives the failure: the
+same machine, a persistent disk or a shared file system. On Vertex AI the container writes to a local
+`/app/output` and uploads it only at the end, so a preempted Spot job restarts with an empty directory.
 
 ## Data split and sampling
 

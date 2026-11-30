@@ -9,6 +9,7 @@ consumes them::
     metadata.json                    # Run summary: environment, history, test metrics, artifact list
     model/                           # Everything inference needs
         weights.ckpt                 #   Lightning checkpoint (best epoch)
+        last.ckpt                    #   Latest epoch, only while a ``resume=True`` run is unfinished
         index_mapping.pkl            #   Categorical → int mapping
         architecture.svg             #   Model architecture diagram
         summary.txt                  #   Layer / parameter summary
@@ -235,6 +236,25 @@ def get_plot_history_path(task_dir: str) -> str:
 def get_training_logs_dir(task_dir: str) -> str:
     """``save_dir`` of the Lightning ``CSVLogger`` (it writes ``lightning_logs/metrics.csv`` below it)."""
     return os.path.join(task_dir, TRAINING_DIR)
+
+
+#: ``name`` of the Lightning ``CSVLogger`` (sub-directory of :func:`get_training_logs_dir`).
+LIGHTNING_LOGS_NAME = "lightning_logs"
+
+
+def get_lightning_metrics_path(task_dir: str) -> str:
+    """Raw per-step metrics written by the Lightning ``CSVLogger`` (``training/lightning_logs/metrics.csv``)."""
+    return os.path.join(get_training_logs_dir(task_dir), LIGHTNING_LOGS_NAME, "metrics.csv")
+
+
+def get_last_checkpoint_path(task_dir: str) -> str:
+    """Checkpoint of the latest finished epoch (``model/last.ckpt``).
+
+    Written every epoch only when training runs with ``resume=True``, and
+    deleted once the run succeeds. Not an inference artifact:
+    :func:`find_checkpoint` never returns it.
+    """
+    return os.path.join(get_model_dir(task_dir), "last.ckpt")
 
 
 def get_sample_train_path(task_dir: str) -> str:

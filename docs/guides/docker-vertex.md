@@ -66,6 +66,11 @@ make vertex-run ARGS="--project examples.movielens100k_slate.config.movielens100
 
 Artifacts are uploaded to `$GCS_BUCKET/training-jobs/$JOB_NAME/`.
 
+!!! warning "`--resume` does not survive Spot preemption yet"
+    The container trains in a local `/app/output` and uploads it only when training finishes. A preempted
+    Spot job restarts on a new VM with an empty directory, so [`--resume`](training-parameters.md#resuming-a-killed-run)
+    finds no `last.ckpt` and the run starts over.
+
 ## Getting models back
 
 ```bash
