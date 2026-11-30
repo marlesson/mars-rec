@@ -27,17 +27,22 @@ if __name__ == "__main__":
             "hidden_size": 64,
             "dropout": 0.1,
         },
-        epochs=8,
+        epochs=10,
         batch_size=256,
         learning_rate=0.001,
         loss_function="bce_logits",
-        negative_proportion=0.5,
+        # 9 sampled negatives per positive (0.5 gave 1): +0.016 validation ndcg@10.
+        negative_proportion=0.9,
         test_size=0.1,
         val_size=0.1,
         dataset_split_method="time",
         test_split_type="time",
         device="cpu",
         early_stopping_patience=3,
+        # Keep the epoch with the best validation ranking, not the lowest val_loss:
+        # val_loss scores sampled negatives row by row and disagrees with ranking quality.
+        monitor_metric="val_ndcg@10",
+        monitor_mode="max",
         metrics=["loss", "binary_accuracy"],
         ranking_metrics=True,
     )

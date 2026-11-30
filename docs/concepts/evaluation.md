@@ -68,8 +68,8 @@ personalisation. The training log prints the model and baseline side by side:
 
 ```text
   metric                    model popularity
-  ndcg@10                  0.3126     0.3976
-  coverage@10              0.4569     0.4478
+  ndcg@10                  0.3674     0.3976
+  coverage@10              0.4539     0.4478
 ```
 
 ## ROC-AUC
