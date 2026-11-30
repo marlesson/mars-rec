@@ -66,10 +66,30 @@ make vertex-run ARGS="--project examples.movielens100k_slate.config.movielens100
 
 Artifacts are uploaded to `$GCS_BUCKET/training-jobs/$JOB_NAME/`.
 
-!!! warning "`--resume` does not survive Spot preemption yet"
-    The container trains in a local `/app/output` and uploads it only when training finishes. A preempted
-    Spot job restarts on a new VM with an empty directory, so [`--resume`](training-parameters.md#resuming-a-killed-run)
-    finds no `last.ckpt` and the run starts over.
+The upload also runs when training fails, so logs and partial outputs are available to debug it.
+The job keeps the `mars-rec` exit code.
+
+### Spot preemption and `--resume`
+
+Spot VMs (`SPOT=1`, the default) can be preempted. Vertex AI then restarts the job on a new VM with an
+empty disk, and your code runs again from the start. Add `--resume` to make the restarted job continue
+from the last finished epoch instead of starting over:
+
+```bash
+make vertex-run ARGS="--project examples.movielens.config.movielens \
+  --recommender-module-class examples.movielens.model.MovieLensNCF \
+  --epochs 50 --device cuda --resume"
+```
+
+With a GCS `AIP_MODEL_DIR`, the entrypoint sets `MARS_REC_CHECKPOINT_URI=<AIP_MODEL_DIR>/checkpoints`.
+After every epoch the run directory is mirrored to `<checkpoints>/<task_id>/`. A restarted job finds no
+local `last.ckpt`, restores the run from there and resumes. The copy is deleted when the run succeeds.
+If the job sets `baseOutputDirectory`, Vertex's own `AIP_CHECKPOINT_DIR` is used instead.
+
+!!! note
+    The first epoch of a restarted job comes after the last *mirrored* epoch. Work done since that
+    upload is redone. Each upload sends only the files that changed (`gcloud storage rsync`), mostly
+    `last.ckpt`. A failed upload is logged and never stops training.
 
 ## Getting models back
 

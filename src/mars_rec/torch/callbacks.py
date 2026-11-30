@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import os
+from typing import Callable, Optional
+
 import pytorch_lightning as pl
+from pytorch_lightning.callbacks import ModelCheckpoint
 
 
 class DynamicNegativeMiningCallback(pl.Callback):
@@ -63,3 +67,45 @@ class DynamicNegativeMiningCallback(pl.Callback):
 
 
 __all__ = ["DynamicNegativeMiningCallback"]
+
+
+class LastEpochCheckpoint(ModelCheckpoint):
+    """Keeps ``last.ckpt`` (the latest finished epoch) and reports every new save.
+
+    A ``ModelCheckpoint`` with ``monitor=None`` and ``save_top_k=1`` overwrites
+    ``<dirpath>/<filename>.ckpt`` after every epoch. ``on_saved(path)`` runs
+    once the file is completely written (e.g. to mirror it to durable storage
+    with :mod:`mars_rec.utils.checkpoint_sync`), only on the global-zero rank.
+
+    Not ``save_last=True`` on the monitored checkpoint: Lightning only refreshes
+    "last" when a top-k checkpoint was saved, so it goes stale as soon as the
+    monitored metric stops improving.
+    """
+
+    def __init__(self, dirpath: str, filename: str, on_saved: Optional[Callable[[str], None]] = None) -> None:
+        super().__init__(dirpath=dirpath, filename=filename, enable_version_counter=False, save_top_k=1, monitor=None)
+        self._on_saved = on_saved
+        self._last_reported = None
+
+    @property
+    def path(self) -> str:
+        return os.path.join(self.dirpath, f"{self.filename}{self.FILE_EXTENSION}")
+
+    def _report_if_saved(self, trainer: pl.Trainer) -> None:
+        if self._on_saved is None or not trainer.is_global_zero or not os.path.exists(self.path):
+            return
+        # Changes only when the file is rewritten (not when this hook runs again, e.g. at the
+        # end of validation after the save at the end of the training epoch).
+        stat = os.stat(self.path)
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        if stamp != self._last_reported:
+            self._last_reported = stamp
+            self._on_saved(self.path)
+
+    def on_train_epoch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
+        super().on_train_epoch_end(trainer, pl_module)
+        self._report_if_saved(trainer)
+
+    def on_validation_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
+        super().on_validation_end(trainer, pl_module)
+        self._report_if_saved(trainer)
