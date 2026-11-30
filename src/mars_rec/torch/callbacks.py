@@ -66,7 +66,21 @@ class DynamicNegativeMiningCallback(pl.Callback):
         self._inject(trainer.val_dataloaders, model, device)
 
 
-__all__ = ["DynamicNegativeMiningCallback"]
+class NegativeSamplerEpochCallback(pl.Callback):
+    """Call ``set_epoch(epoch)`` on the training dataset at the start of every epoch.
+
+    Epoch-dependent negative samplers (``CurriculumNegativeSampler``) read
+    the epoch to set their difficulty. Without this callback the curriculum
+    never advances past epoch 0. DataLoader workers are recreated every epoch
+    (not persistent), so they receive the updated sampler.
+    """
+
+    def on_train_epoch_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
+        dataloader = trainer.train_dataloader
+        for dl in dataloader if isinstance(dataloader, (list, tuple)) else [dataloader]:
+            setter = getattr(getattr(dl, "dataset", None), "set_epoch", None)
+            if callable(setter):
+                setter(trainer.current_epoch)
 
 
 class LastEpochCheckpoint(ModelCheckpoint):
@@ -109,3 +123,6 @@ class LastEpochCheckpoint(ModelCheckpoint):
     def on_validation_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
         super().on_validation_end(trainer, pl_module)
         self._report_if_saved(trainer)
+
+
+__all__ = ["DynamicNegativeMiningCallback", "LastEpochCheckpoint", "NegativeSamplerEpochCallback"]

@@ -72,30 +72,65 @@ Column("history_artist_ids", IOType.INDEXABLE_ARRAY, same_index_as="artist_id")
 
 ## Dataset classes
 
-`dataset_class` controls how training samples (and negatives) are produced. The bundled classes
-live in [`mars_rec.data.dataset`](../reference/api/data.md):
+`dataset_class` controls how training samples (and negatives) are produced.
+
+### Negative samplers
+
+Every negative-sampling dataset shares one loop. It takes a context row (a real interaction),
+swaps its item for a negative, re-reads that item's metadata columns and candidate features, and
+labels the row `0`. Only *which item* differs between strategies, and that choice is made by a
+[`NegativeSampler`][mars_rec.data.negative_sampling.NegativeSampler]. Pick one with
+`InteractionsWithNegativeSamplingDataset`:
+
+```python
+from mars_rec.data.dataset import InteractionsWithNegativeSamplingDataset
+from mars_rec.data.negative_sampling import (
+    MixtureNegativeSampler, PopularityNegativeSampler, TimeAwareNegativeSampler, UniformNegativeSampler,
+)
+
+ProjectConfig(
+    ...,
+    dataset_class=InteractionsWithNegativeSamplingDataset,
+    dataset_extra_params={
+        "sampler": MixtureNegativeSampler([
+            (UniformNegativeSampler(), 0.3),
+            (PopularityNegativeSampler(smoothing_factor=0.75), 0.5),
+            (TimeAwareNegativeSampler(), 0.2),
+        ]),
+    },
+)
+```
+
+| Sampler | Negatives | Shortcut dataset class |
+|---|---|---|
+| `UniformNegativeSampler` | Uniformly sampled from the full catalogue | `InteractionsWithNegativeItemGenerationDataset` |
+| `AvailableItemsNegativeSampler` | Sampled from the per-row slate (`available_items_column_name`) | `InteractionsWithNegativeItemGenerationByAvailableItemsDataset` |
+| `PopularityNegativeSampler` | Sampled proportionally to item popularity | `InteractionsWithPopularityBasedNegativeSamplingDataset` |
+| `TimeAwareNegativeSampler` | Only items that already existed at interaction time | `InteractionsWithTimeAwareNegativeSamplingDataset` |
+| `CurriculumNegativeSampler` | Uniform at first, popularity-weighted as the epochs advance | `InteractionsWithCurriculumNegativeSamplingDataset` |
+| `HardNegativeColumnSampler` | Pre-computed hard negatives stored in a column (random fallback) | `InteractionsWithHardNegativeMiningDataset` |
+| `EmbeddingNeighborNegativeSampler` | Pre-computed top-K nearest-neighbour table | `InteractionsWithEmbeddingHardNegativeDataset` |
+| `CandidateProviderNegativeSampler` | The project's `CandidateProvider` eligible pool | `InteractionsWithCandidateProviderNegativeDataset` |
+| `DynamicNegativeSampler` | Dynamic negative sampling (DNS): highest-scoring of K candidates under the current model | `InteractionsWithDynamicNegativeMiningDataset` |
+| `CandidateProviderDynamicNegativeSampler` | DNS over candidates drawn from a `CandidateProvider` pool | `InteractionsWithDynamicNegativeMiningCandidateProviderDataset` |
+| `MixedDynamicUniformNegativeSampler` | Per-slot mix of uniform and DNS negatives | `InteractionsWithMixedDnsUniformDataset` |
+| `MixedHardNegativeSampler` | Neighbours / popularity / uniform with per-source ratios | `InteractionsWithMixedHardNegativeDataset` |
+| `MixtureNegativeSampler` | Any samplers, each slot drawn from one by weight | — |
+
+The shortcut classes keep their constructor arguments, which go in `dataset_extra_params` as before.
+Each dataset (train, validation, test) works on its own copy of the sampler. The training task
+gives DNS samplers the live model (`DynamicNegativeMiningCallback`) and tells every sampler the
+current epoch (`NegativeSamplerEpochCallback`). To write your own strategy, subclass `NegativeSampler`
+(see [Extending](../guides/extending.md#adding-a-negative-sampling-strategy)).
+
+### Other dataset classes
+
+The other bundled classes live in [`mars_rec.data.dataset`](../reference/api/data.md):
 
 | Class | Negatives |
 |---|---|
 | `InteractionsDataset` | None. Rows are used as-is (explicit labels) |
-| `InteractionsWithNegativeItemGenerationDataset` | Uniformly sampled from the full catalogue |
-| `InteractionsWithNegativeItemGenerationByAvailableItemsDataset` | Sampled from the per-row slate (`available_items_column_name`) |
-| `InteractionsWithPopularityBasedNegativeSamplingDataset` | Sampled proportionally to item popularity |
-| `InteractionsWithInBatchNegativesDataset` | Positives of other rows in the same batch |
-| `InteractionsWithTimeAwareNegativeSamplingDataset` | Only items that already existed at interaction time |
-| `InteractionsWithCurriculumNegativeSamplingDataset` | Progressively harder negatives as training advances |
-| `InteractionsWithHardNegativeMiningDataset` | Pre-computed hard negatives stored in a column (random fallback) |
-| `InteractionsWithEmbeddingHardNegativeDataset` | Pre-computed top-K nearest-neighbour table |
-| `InteractionsWithCandidateProviderNegativeDataset` | The project's `CandidateProvider` eligible pool |
-| `InteractionsWithDynamicNegativeMiningDataset` | Dynamic negative sampling (DNS): highest-scoring of K candidates under the current model |
-| `InteractionsWithDynamicNegativeMiningCandidateProviderDataset` | DNS over candidates drawn from a `CandidateProvider` pool |
-| `InteractionsWithMixedDnsUniformDataset` | Per-slot mix of uniform and DNS negatives |
-| `InteractionsWithMixedHardNegativeDataset` | Mixture of three negative sources with per-class proportions |
-
-Class-specific constructor arguments (for example `hard_negative_column` or `uniform_fraction`)
-go in `ProjectConfig.dataset_extra_params`. The DNS variants need the current model's scores, so
-the training task attaches `DynamicNegativeMiningCallback` for them automatically. For each class's
-options, see the [`mars_rec.data.dataset` reference](../reference/api/data.md#mars_rec.data.dataset).
+| `InteractionsWithInBatchNegativesDataset` | Positives of other rows in the same batch, as an auxiliary output for the loss |
 
 The amount of negative sampling is set at training time with `--negative-proportion`.
 

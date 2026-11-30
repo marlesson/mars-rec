@@ -1394,14 +1394,22 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
                 )
             )
 
-        # Auto-inject the DNS callback when the project uses a dataset that
-        # exposes ``set_model`` (DNS-style score-driven hard negatives).
-        # Without this the sampler silently falls back to uniform random.
-        ds_cls = self.project_config.dataset_class
-        if hasattr(ds_cls, "set_model"):
+        # Negative samplers that score candidates with the live model (DNS) get it
+        # injected; without this they silently fall back to uniform. Datasets that
+        # predate ``needs_model`` opt in by exposing ``set_model``.
+        train_dataset = self.train_dataset
+        needs_model = getattr(train_dataset, "needs_model", None)
+        if needs_model is None:
+            needs_model = callable(getattr(train_dataset, "set_model", None))
+        if needs_model:
             from mars_rec.torch.callbacks import DynamicNegativeMiningCallback
 
             callbacks.append(DynamicNegativeMiningCallback())
+        # Epoch-dependent samplers (curriculum) are told the epoch.
+        if callable(getattr(train_dataset, "set_epoch", None)):
+            from mars_rec.torch.callbacks import NegativeSamplerEpochCallback
+
+            callbacks.append(NegativeSamplerEpochCallback())
 
         return callbacks
 
