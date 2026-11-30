@@ -735,6 +735,11 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
     to users.
     """
 
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        if self.accumulate_grad_batches < 1:
+            raise ValueError(f"accumulate_grad_batches must be >= 1, got {self.accumulate_grad_batches}")
+
     recommender_module_class: str = luigi.Parameter(
         description="Should be like mars_rec.model.base_model.LogisticRegression",
     )
@@ -768,6 +773,18 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
     # Empty string = auto: ``"16-mixed"`` on CUDA, ``"32-true"`` elsewhere.
     # T4/L4/A100 all benefit from FP16 mixed; bf16 only on Ampere+.
     precision: str = luigi.Parameter(default="")
+    #: Parameters added after 0.2.0. While at their default value they are left out of the
+    #: task id (see :meth:`to_str_params`), so adding them did not change the task id, and
+    #: therefore the cache, of any existing run. A subclass that adds parameters extends it:
+    #: ``_ID_NEUTRAL_AT_DEFAULT = SupervisedModelTraining._ID_NEUTRAL_AT_DEFAULT + ("my_param",)``.
+    _ID_NEUTRAL_AT_DEFAULT: Tuple[str, ...] = ("accumulate_grad_batches", "torch_compile", "torch_compile_params")
+
+    # Gradient accumulation: one optimizer step every N batches (effective batch = N × batch_size).
+    accumulate_grad_batches: int = luigi.IntParameter(default=1)
+    # torch.compile the model's forward for training. ``torch_compile_params`` is forwarded to
+    # torch.compile (e.g. {"mode": "reduce-overhead"} or {"backend": "aot_eager"}).
+    torch_compile: bool = luigi.BoolParameter(default=False)
+    torch_compile_params: dict = luigi.DictParameter(default={})
     # Resumable training. Not part of the task id: a resumed run is the same run.
     resume: bool = luigi.BoolParameter(
         default=False,
@@ -942,7 +959,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         except Exception:  # noqa: BLE001 — never let viz crash training
             logger.warning("Architecture diagram generation failed — continuing", exc_info=True)
 
-        lit_module = self.create_lightning_module(module)
+        lit_module = self.create_lightning_module(self._compile_for_training(module))
         log_steps = max(1, min(50, len(train_loader)))
         # Before create_trainer: the CSVLogger deletes an existing metrics.csv.
         resume_checkpoint = self._prepare_resume()
@@ -1292,6 +1309,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
             log_every_n_steps=log_every_n_steps,
             num_sanity_val_steps=0,
             precision=self._resolve_precision(),
+            accumulate_grad_batches=self.accumulate_grad_batches,
         )
 
         if self.gradient_norm_clipping:
@@ -1460,6 +1478,37 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         remote = self._remote_run_uri()
         if remote:
             checkpoint_sync.remove(remote)
+
+    def to_str_params(self, only_significant: bool = False, only_public: bool = False) -> Dict[str, str]:
+        """Luigi's parameter serialisation, minus ``_ID_NEUTRAL_AT_DEFAULT`` parameters at their default.
+
+        Luigi builds the task id from ``to_str_params(only_significant=True)``. Without
+        this, every new parameter would change the id of every existing run.
+        """
+        params = super().to_str_params(only_significant=only_significant, only_public=only_public)
+        if only_significant:
+            declared = dict(self.get_params())
+            for name in self._ID_NEUTRAL_AT_DEFAULT:
+                if name in params and params[name] == declared[name].serialize(declared[name]._default):
+                    del params[name]
+        return params
+
+    def _compile_for_training(self, module: nn.Module) -> nn.Module:
+        """Compile ``module`` in place with :meth:`torch.nn.Module.compile` when ``torch_compile`` is set.
+
+        Not ``torch.compile(module)``: it returns an ``OptimizedModule`` whose
+        ``state_dict`` keys gain an ``_orig_mod.`` prefix, so its checkpoint would not
+        load into the plain model at inference time. Not ``module.forward =
+        torch.compile(module.forward)`` either: the module could no longer be pickled,
+        which breaks samplers that ship the live model to DataLoader workers (DNS with
+        ``generator_workers > 0`` under the ``spawn`` start method). ``Module.compile``
+        keeps the keys and the module picklable (a worker gets it uncompiled).
+        """
+        if self.torch_compile:
+            params = dict(self.torch_compile_params or {})
+            logger.info("torch.compile(%s)", ", ".join(f"{k}={v!r}" for k, v in params.items()) or "defaults")
+            module.compile(**params)
+        return module
 
     def _prepare_resume(self) -> Optional[str]:
         """Checkpoint to continue from (``resume=True`` and ``model/last.ckpt`` exists), else ``None``.

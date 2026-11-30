@@ -279,6 +279,15 @@ These are per-batch training / validation metrics. Offline top-k ranking metrics
 training) live in `src/mars_rec/evaluation.py::compute_ranking_metrics`; add them there, with a
 hand-computed test in `tests/test_evaluation.py`, and list them in `ranking_metric_names`.
 
+### Adding a training parameter
+
+A new significant Luigi parameter changes the `task_id` (the cache key) of **every** existing run, because
+Luigi hashes all significant parameters, defaults included. To avoid that, add its name to
+`TorchModelTraining._ID_NEUTRAL_AT_DEFAULT` (a class attribute: project subclasses that add parameters extend it the same way). `TorchModelTraining.to_str_params` then leaves it out
+of the task id while it is at its default, so old runs keep their id and only non-default values create
+new runs. `tests/test_training_flags.py` pins task ids from 0.2.0. A parameter that does not change the
+trained model (like `resume`) uses `significant=False` instead.
+
 ### Adding a new optimizer
 
 1. Add it to `src/mars_rec/torch/optimizer.py`
