@@ -149,6 +149,86 @@ split has a single class, since it is undefined there.
 `--prefilter` ranks the pool of the project's
 [`CandidateProvider`][mars_rec.filtering.CandidateProvider] instead of the full catalog.
 
+## Exporting for serving: `mars-rec export`
+
+`mars-rec export` saves the trained model in a format that runs without MARS-Rec, next to an
+`export.json` manifest that describes its inputs and output:
+
+```bash
+mars-rec export --task-id <TASK_ID>                        # torch.export (.pt2), the default
+mars-rec export --task-id <TASK_ID> --format torchscript
+mars-rec export --task-id <TASK_ID> --format onnx          # needs: pip install onnx onnxscript
+```
+
+| Format | File | Load with | Notes |
+|---|---|---|---|
+| `pt2` | `model.pt2` | `torch.export.load(path).module()` | Recommended by PyTorch. No extra dependency |
+| `torchscript` | `model.torchscript.pt` | `torch.jit.load(path)` | `torch.jit` is deprecated. Tracing freezes data-dependent control flow |
+| `onnx` | `model.onnx` | ONNX Runtime and others | Needs `onnx` + `onnxscript`, not installed by MARS-Rec. Checked with `onnxruntime` when it is installed |
+
+How it works:
+
+- **What is exported.** The model's `forward`, with a dynamic batch dimension. It takes the **indexed**
+  inputs in `ProjectConfig.input_columns` order and returns what `forward` returns.
+- **Example inputs.** By default these are real rows of the run's validation split, built by the
+  training dataset class. Array, sequence and item-metadata inputs therefore have their real shapes.
+  This needs the run's dataset files (the same `OUTPUT_PATH`). Without them, a model whose inputs are
+  all scalars is exported with a synthetic batch. `--data rows.csv` uses raw rows pre-processed like
+  `predict` instead, but not for projects with `metadata_columns`.
+- **Checks.** The exported file is reloaded and compared with the model on two batch sizes before the
+  command succeeds. A mismatch fails the export.
+- **Output location.** Files go to `model/export/` in the run, or to `--output`.
+
+```json
+{
+  "format": "pt2",
+  "file": "model.pt2",
+  "example_inputs": "validation split of the run",
+  "inputs": [
+    {
+      "name": "user_id",
+      "column_type": "INDEXABLE",
+      "dtype": "int64",
+      "shape": [
+        "batch"
+      ]
+    },
+    {
+      "name": "item_id",
+      "column_type": "INDEXABLE",
+      "dtype": "int64",
+      "shape": [
+        "batch"
+      ]
+    },
+    {
+      "name": "item_genre_vec",
+      "column_type": "FLOAT_ARRAY",
+      "dtype": "float32",
+      "shape": [
+        "batch",
+        19
+      ]
+    }
+  ],
+  "output": {
+    "dtype": "float32",
+    "shape": [
+      "batch"
+    ]
+  },
+  "check": {
+    "checked": true,
+    "max_abs_diff_example": 0.0,
+    "max_abs_diff_smaller": 0.0
+  }
+}
+```
+
+!!! warning "Pre-processing is not exported"
+    The graph expects indices, not raw ids. Map raw values with the run's `model/index_mapping.pkl`
+    (`0` = unknown) as training does, and serve the export together with that file.
+
 ## Architecture diagram: `mars-rec visualize`
 
 Every training run already writes `model/architecture.svg`. To regenerate or inspect it:

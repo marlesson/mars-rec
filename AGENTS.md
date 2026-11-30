@@ -40,10 +40,11 @@ MARS-Rec is a framework for training deep learning models for recommendation sys
 ```
 src/mars_rec/          # Framework source code (the only installable package)
   meta_config.py            # ProjectConfig, Column, IOType — central definitions
-  cli.py                    # CLI (Click): "run supervised", "run data", "list", "results", "predict", "evaluate", "visualize"
+  cli.py                    # CLI (Click): "run supervised", "run data", "list", "results", "predict", "evaluate", "export", "visualize"
   run_config.py             # Run files (.toml/.yaml/.json) → validated task params / Luigi config section (`run supervised --config`)
   filtering.py              # CandidateProvider / CandidateFilter — inference-time candidate pools
   inference.py              # Standalone inference + evaluation (run_inference, run_evaluate)
+  export.py                 # export_model — torch.export / TorchScript / ONNX + export.json manifest (`mars-rec export`)
   evaluation.py             # Offline ranking evaluation: queries, full-catalog ranking, metrics, popularity baseline
   visualization.py          # Architecture visualization — single module, SVG-only.
                             # Exposes generate_architecture_diagram(), trace_model_shapes(),
@@ -230,7 +231,7 @@ Luigi marks tasks as DONE based on the existence of output files. For `Supervise
 
 ### 7. CLI commands
 
-The CLI exposes seven commands rooted at `mars-rec`:
+The CLI exposes eight commands rooted at `mars-rec`:
 
 | Command | Purpose |
 |---|---|
@@ -240,6 +241,7 @@ The CLI exposes seven commands rooted at `mars-rec`:
 | `results [--project] [--metric] [--sort-by] [--params] [--limit] [--group-seeds]` | Compare metrics across runs; reads `params.json` + `history.csv` + `metadata.json`. Epoch metrics are those of the best epoch (`metadata.json` `history.best_metrics`, else `monitor_metric`/`monitor_mode` over `history.csv`), not the last. `--group-seeds` merges runs whose params differ only in `seed` into `mean ± std` rows with `n_seeds`. |
 | `predict --task-id … --data … [--top-k] [--device]` | Standalone batch inference → `result.json` with top-k items per user. Implemented in `inference.run_inference`. |
 | `evaluate --task-id … [--data] [--name] [--metric] [--ranking-metrics] [--split]` | Re-run evaluation on original splits (Flow 1) or on an external CSV/parquet (Flow 2). Implemented in `simulation.training.run_evaluate`. Each evaluation writes to `eval/<name>/` (`test` for Flow 1, the `--data` file stem for Flow 2); only `eval/test` refreshes `metadata.json`, which is what `list/results` read. |
+| `export --task-id … [--format {pt2,torchscript,onnx}] [--data] [--output]` | Export `forward` with a dynamic batch dim (`export.py::export_model`), reload it and check it against the model on two batch sizes, and write `export.json` (inputs/output contract). Example inputs: the run's validation split (real array/metadata shapes), else `--data`, else a synthetic batch for scalar-only inputs. ONNX needs `onnx` + `onnxscript` (not dependencies). Index mapping stays outside the export. |
 | `visualize --task-id … [--mode {svg,summary}] [--trace/--no-trace] [--output]` | Generate the architecture diagram. `svg` (default) writes a hand-rolled SVG flow diagram with role colors + feature pills + tensor shapes. `summary` prints a text table. `--trace` (default on) runs a forward pass with synthetic inputs to capture real tensor shapes via hooks. The legacy `block`/`torchviz` modes and the `--format` flag were removed in the visualization refactor — every training run now emits `architecture.svg` next to the checkpoint automatically. |
 
 All `list/results` lookups read `output/models/SupervisedModelTraining/results/<task_id>/`. The layout inside a task directory (`model/`, `training/`, `eval/<name>/`) is defined only in `utils/files.py` — build artifact paths with its helpers, never by joining file names; old flat-layout runs are still readable through the same helpers.

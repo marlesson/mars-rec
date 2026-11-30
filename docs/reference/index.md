@@ -9,6 +9,7 @@
 | [`mars_rec.simulation.training`](api/training.md) | `SupervisedModelTraining`, `run_evaluate`, the loss / optimizer registries |
 | [`mars_rec.run_config`](api/run_config.md) | `load_run_config`: training parameters from TOML / YAML / JSON run files |
 | [`mars_rec.inference`](api/inference.md) | `run_inference`: standalone batch top-k prediction |
+| [`mars_rec.export`](api/export.md) | `export_model`: `torch.export` / TorchScript / ONNX export with a serving manifest |
 | [`mars_rec.filtering`](api/filtering.md) | `CandidateProvider` / `CandidateFilter`: inference-time candidate pools |
 | [`mars_rec.visualization`](api/visualization.md) | Architecture diagrams (SVG) and text summaries |
 | [`mars_rec.data`](api/data.md) | `BasePrepareDataFrames`, dataset classes, download helpers |
