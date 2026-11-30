@@ -40,11 +40,44 @@ These metrics are computed per batch during training. Offline top-k ranking metr
 1. Implement or import it (custom optimizers live in `mars_rec/torch/optimizer.py`).
 2. Register it in `TORCH_OPTIMIZERS` (or `TORCH_LR_SCHEDULERS`) in `mars_rec/simulation/training.py`.
 
+## Adding a negative-sampling strategy
+
+Subclass [`NegativeSampler`][mars_rec.data.negative_sampling.NegativeSampler]. Read what the strategy
+needs in `setup`, and return one item index per negative slot from `sample`:
+
+```python
+import numpy as np
+from mars_rec.data.negative_sampling import NegativeSampler
+
+
+class SameCategoryNegativeSampler(NegativeSampler):
+    """Negatives from the positive item's category (hard, but still a different item)."""
+
+    def setup(self, data_frame):
+        self.category_of = ...      # item idx -> category, from data_frame or your metadata
+        self.items_by_category = ...
+
+    def sample(self, context_rows, original_items, negative_input):
+        out = []
+        for item in original_items:
+            pool = self.items_by_category[self.category_of[item]]
+            out.append(self.dataset._random_negative(item) if len(pool) < 2 else np.random.choice(pool[pool != item]))
+        return np.asarray(out, dtype=np.int64)
+```
+
+Then use `dataset_class=InteractionsWithNegativeSamplingDataset` with
+`dataset_extra_params={"sampler": SameCategoryNegativeSampler()}`, alone or inside a
+`MixtureNegativeSampler`. The dataset handles the rest: context rows, metadata and candidate-feature
+lookup for the new items, labels and the epoch length. `self.dataset` exposes helpers such as
+`_random_negative(s)`, `_negative_item_pool` and `_restrict_to_pool`. Set `needs_model = True` to
+receive the live model in `set_model`, and implement `set_epoch` to follow the epochs. Draw random
+numbers with `np.random` / `random`, which training seeds, so runs stay reproducible.
+
 ## Adding a dataset class
 
-Subclass [`InteractionsDataset`][mars_rec.data.dataset.InteractionsDataset] to change how samples
-and negatives are produced, then reference it from `ProjectConfig.dataset_class`. A generic class
-can go in `mars_rec/data/dataset.py`. A project-specific one belongs in your project.
+Subclass [`InteractionsDataset`][mars_rec.data.dataset.InteractionsDataset] to change how samples are
+produced in other ways, then reference it from `ProjectConfig.dataset_class`. A generic class can go in
+`mars_rec/data/dataset.py`. A project-specific one belongs in your project.
 
 ## Before opening a PR
 
