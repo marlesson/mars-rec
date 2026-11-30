@@ -398,8 +398,9 @@ class TestMRR:
 class TestComputeRocAuc:
     """Tests for ``mars_rec.inference.compute_roc_auc``.
 
-    The training-side twin (``SupervisedModelTraining._compute_roc_auc``)
-    is exercised end-to-end in ``test_training_e2e.py``.
+    It wraps ``mars_rec.evaluation.compute_roc_auc`` (unit-tested in
+    ``test_evaluation.py``), which ``SupervisedModelTraining._compute_roc_auc``
+    also calls; that path is exercised end-to-end in ``test_training_e2e.py``.
     """
 
     @staticmethod
@@ -438,16 +439,15 @@ class TestComputeRocAuc:
         y_true = torch.tensor([3, 3, 3, 3])
         assert compute_roc_auc(torch.randn(4, 5), y_true) == {}
 
-    def test_binary_logit_loss_applies_sigmoid(self):
-        """For logit losses the raw scores are squashed with sigmoid; without
-        it, clipping to [0, 1] would flatten every negative logit to 0."""
+    def test_binary_raw_logits_are_ranked_as_is(self):
+        """ROC-AUC uses the raw scores whatever the loss: negative logits are no
+        longer clipped to 0 (which tied them and lowered the AUC)."""
         from mars_rec.inference import compute_roc_auc
 
         y_true = torch.tensor([0, 0, 1, 1])
         logits = torch.tensor([-3.0, -1.0, -0.5, 2.0])  # well ordered, mostly < 0
-        assert compute_roc_auc(logits, y_true, "bce_logits") == {"roc_auc": pytest.approx(1.0)}
-        # Without sigmoid, -3/-1/-0.5 all clip to 0 → ties lower the AUC.
-        assert compute_roc_auc(logits, y_true, "bce")["roc_auc"] < 1.0
+        for loss in ("bce_logits", "bce", "bpr", "ranknet", None):
+            assert compute_roc_auc(logits, y_true, loss) == {"roc_auc": pytest.approx(1.0)}
 
     def test_binary_probabilities(self):
         from mars_rec.inference import compute_roc_auc

@@ -12,6 +12,7 @@ from mars_rec.evaluation import (
     InteractionHistory,
     build_ranking_queries,
     compute_ranking_metrics,
+    compute_roc_auc,
     evaluate_rankings,
     positive_mask,
     rank_candidates,
@@ -295,3 +296,48 @@ class TestEvaluateRankings:
     def test_misaligned_inputs_raise(self):
         with pytest.raises(ValueError):
             evaluate_rankings(self._queries(), [np.zeros(3)], [_arr(1, 2, 3)], ks=[1])
+
+
+# ---------------------------------------------------------------------------
+# ROC-AUC
+# ---------------------------------------------------------------------------
+
+
+class TestComputeRocAuc:
+    def test_negative_logits_keep_their_order(self):
+        """Raw logits (bpr / ranknet / lambdarank) are mostly < 0. Clipping them
+        to [0, 1] used to tie them all at 0 and lower the AUC."""
+        y_true = _arr(0, 0, 1, 1)
+        assert compute_roc_auc(np.array([-3.0, -1.0, -0.5, 2.0]), y_true) == {"roc_auc": pytest.approx(1.0)}
+
+    def test_large_logits_do_not_saturate(self):
+        """sigmoid(20) == sigmoid(30) == 1.0 in float32; raw scores stay ordered."""
+        y_true = _arr(0, 1)
+        assert compute_roc_auc(np.array([20.0, 30.0], dtype=np.float32), y_true) == {"roc_auc": 1.0}
+
+    def test_scores_above_one_keep_their_order(self):
+        """MSE-style outputs can exceed 1; clipping tied them all at 1 (AUC 0.5)."""
+        y_true = _arr(0, 1, 0, 1)
+        assert compute_roc_auc(np.array([1.5, 4.0, 3.5, 3.0]), y_true) == {"roc_auc": pytest.approx(0.75)}
+
+    def test_column_vector_is_binary(self):
+        y_true = _arr(0, 1, 0, 1)
+        scores = np.array([[0.1], [0.9], [0.2], [0.8]])
+        assert compute_roc_auc(scores, y_true) == {"roc_auc": pytest.approx(1.0)}
+
+    def test_accepts_tensors(self):
+        torch = pytest.importorskip("torch")
+        assert compute_roc_auc(torch.tensor([0.2, 0.9]), torch.tensor([0, 1])) == {"roc_auc": 1.0}
+
+    def test_multiclass_ovr_on_present_classes(self):
+        y_true = _arr(0, 1, 2, 0, 1, 2)
+        logits = np.full((6, 5), -10.0)
+        logits[np.arange(6), y_true] = 10.0
+        assert compute_roc_auc(logits, y_true) == {"roc_auc_ovr": pytest.approx(1.0)}
+
+    def test_single_class_is_undefined(self):
+        assert compute_roc_auc(np.array([0.2, 0.8]), _arr(1, 1)) == {}
+
+    def test_failure_is_logged_not_raised(self):
+        # Class index 7 is out of range for 3 logit columns.
+        assert compute_roc_auc(np.zeros((2, 3)), _arr(0, 7)) == {}
