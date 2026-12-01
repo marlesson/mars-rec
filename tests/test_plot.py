@@ -215,3 +215,30 @@ def test_confusion_matrix_reports_threshold_source_and_positive_rates():
     assert "p ≥ 0.3 (validation)" in box
     assert "6.0% on validation" in box
     matplotlib.pyplot.close(fig)
+
+
+def test_plot_scores_splits_relevant_from_other_candidates():
+    other = RNG.normal(-4, 1, 2000)
+    relevant = RNG.normal(-1, 1, 100)
+    fig = plot.plot_scores(other, relevant=relevant, score_label="Model score (logit)")
+    texts = _all_texts(fig)
+    assert any(t.startswith("Relevant items (median") for t in texts)
+    assert any(t.startswith("Other candidates (median") for t in texts)
+    box = next(t for t in texts if "P(rel > other)" in t)
+    assert float(box.split()[-1]) > 0.9  # relevant scores sit well above the others
+    matplotlib.pyplot.close(fig)
+
+
+def test_plot_ranking_metrics_draws_intervals_and_bolds_clear_differences():
+    intervals = {
+        "ndcg@5": {"model": [0.25, 0.35], "baseline": [0.1, 0.2], "relative_difference": [0.5, 1.5]},
+        "ndcg@10": {"model": [0.3, 0.5], "baseline": [0.1, 0.3], "relative_difference": [-0.1, 2.0]},
+    }
+    fig = plot.plot_ranking_metrics(RANKING, BASELINE, intervals=intervals)
+    ndcg = fig.axes[0]
+    labels = {t.get_text(): t.get_fontweight() for t in ndcg.texts}
+    assert labels == {"+100%\n[+50%, +150%]": "bold", "+100%\n[-10%, +200%]": "normal"}
+    assert len(ndcg.collections) == 2  # error bars on the model and baseline bars
+    assert not fig.axes[1].collections  # no intervals for hit_rate: no error bars
+    assert any("95% bootstrap interval over users" in t for t in _all_texts(fig))
+    matplotlib.pyplot.close(fig)

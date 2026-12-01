@@ -45,7 +45,7 @@ src/mars_rec/          # Framework source code (the only installable package)
   filtering.py              # CandidateProvider / CandidateFilter — inference-time candidate pools
   inference.py              # Standalone inference + evaluation (run_inference, run_evaluate)
   export.py                 # export_model — torch.export / TorchScript / ONNX + export.json manifest (`mars-rec export`)
-  evaluation.py             # Offline ranking evaluation: queries, full-catalog ranking, metrics, popularity baseline
+  evaluation.py             # Offline ranking evaluation: queries, full-catalog ranking, metrics, popularity baseline, paired bootstrap CIs
   visualization.py          # Architecture visualization — single module, SVG-only.
                             # Exposes generate_architecture_diagram(), trace_model_shapes(),
                             # extract_model_ir(), render_svg_flow(), load_model_from_task(),

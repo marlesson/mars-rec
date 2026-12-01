@@ -15,7 +15,7 @@ consumes them::
         summary.txt                  #   Layer / parameter summary
     training/                        # How the model was trained
         history.csv                  #   Per-epoch metrics
-        plot_history.jpg             #   Training curves
+        plot_history.png             #   Training curves (plot_history.jpg in runs before 0.3)
         lightning_logs/metrics.csv   #   Raw per-step metrics (CSVLogger)
         samples/
             sample_train.csv         #   100 training rows (after indexing)
@@ -228,9 +228,22 @@ def get_history_path(task_dir: str) -> str:
     return _resolve(task_dir, os.path.join(TRAINING_DIR, "history.csv"))
 
 
-def get_plot_history_path(task_dir: str) -> str:
-    """Path to the training-curves plot (``training/plot_history.jpg``)."""
-    return _resolve(task_dir, os.path.join(TRAINING_DIR, "plot_history.jpg"))
+def get_plot_history_path(task_dir: str, legacy: bool = True) -> str:
+    """Path to the training-curves plot (``training/plot_history.png``).
+
+    Runs written before the figures moved to PNG have ``plot_history.jpg``
+    (in ``training/`` or flat in the task directory); with ``legacy=True`` that
+    file is returned when the PNG does not exist. Writers pass ``legacy=False``.
+    """
+    path = os.path.join(task_dir, TRAINING_DIR, "plot_history.png")
+    if legacy and not os.path.exists(path):
+        for old in (
+            os.path.join(task_dir, TRAINING_DIR, "plot_history.jpg"),
+            os.path.join(task_dir, "plot_history.jpg"),
+        ):
+            if os.path.exists(old):
+                return old
+    return path
 
 
 def get_training_logs_dir(task_dir: str) -> str:

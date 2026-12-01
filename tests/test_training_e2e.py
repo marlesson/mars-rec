@@ -138,7 +138,7 @@ class TestTrainingArtifacts:
             # Architecture SVG is always emitted with trace=True.
             "model/architecture.svg",
             "training/history.csv",
-            "training/plot_history.jpg",
+            "training/plot_history.png",
             "training/lightning_logs/metrics.csv",
             "training/samples/sample_train.csv",
             "training/samples/sample_train_scores.csv",
@@ -358,6 +358,7 @@ class TestRunEvaluateOriginalSplits:
             "ranking_baseline": {},
             "ranking_protocol": {},
             "roc_auc_metrics": {},
+            "ranking_confidence_intervals": {},
         }
 
     def test_missing_task_dir_raises(self, tmp_path):

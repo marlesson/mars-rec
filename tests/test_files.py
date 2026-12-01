@@ -85,7 +85,7 @@ class TestLayout:
         assert rel(files.get_architecture_path(task_dir)) == "model/architecture.svg"
         assert rel(files.get_summary_path(task_dir)) == "model/summary.txt"
         assert rel(files.get_history_path(task_dir)) == "training/history.csv"
-        assert rel(files.get_plot_history_path(task_dir)) == "training/plot_history.jpg"
+        assert rel(files.get_plot_history_path(task_dir)) == "training/plot_history.png"
         assert rel(files.get_training_logs_dir(task_dir)) == "training"
         assert rel(files.get_sample_train_path(task_dir)) == "training/samples/sample_train.csv"
         eval_dir = files.get_eval_dir(task_dir)
@@ -105,6 +105,17 @@ class TestLayout:
 
 class TestLegacyFlatLayout:
     """Runs written before the reorganisation keep every file at the root."""
+
+    @pytest.mark.parametrize("old", ["training/plot_history.jpg", "plot_history.jpg"])
+    def test_plot_history_falls_back_to_the_old_jpeg(self, tmp_path, old):
+        task_dir = str(tmp_path)
+        _touch(os.path.join(task_dir, old))
+        assert files.get_plot_history_path(task_dir) == os.path.join(task_dir, old)
+        # Writers always get the PNG, and once it exists readers do too.
+        png = os.path.join(task_dir, "training", "plot_history.png")
+        assert files.get_plot_history_path(task_dir, legacy=False) == png
+        _touch(png)
+        assert files.get_plot_history_path(task_dir) == png
 
     def test_reads_fall_back_to_flat_files(self, tmp_path):
         task_dir = str(tmp_path)

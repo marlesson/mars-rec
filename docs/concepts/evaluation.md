@@ -72,6 +72,30 @@ personalisation. The training log prints the model and baseline side by side:
   coverage@10              0.4539     0.4478
 ```
 
+## Confidence intervals
+
+A difference of a few percent between the model and the baseline can be noise. The test evaluation
+therefore adds a 95% interval to every per-user metric (accuracy metrics, `avg_popularity`,
+`novelty`) with [`paired_bootstrap_ci`][mars_rec.evaluation.paired_bootstrap_ci]: 1000 resamples of
+the evaluated **users** with replacement, the same users for the model and the baseline. Because the
+resamples are paired, the interval of the difference removes what both share (some users are easy
+for every ranker) and is much narrower than the two intervals side by side suggest. When it
+excludes 0, the difference holds across users; when it does not, the run cannot tell the two apart.
+`coverage` and `gini` describe the whole set of lists rather than a user and get no interval.
+
+```json
+"ndcg@10": {
+  "model": [0.314, 0.426],
+  "baseline": [0.347, 0.451],
+  "difference": [-0.054, -0.004],
+  "relative_difference": [-0.139, -0.011]
+}
+```
+
+The bootstrap draws from its own generator (seeded with the run's `seed`), so it changes neither the
+ranking nor the metrics. The intervals reflect the users of this test split; differences between
+training seeds are a separate source of variance (see `mars-rec results --group-seeds`).
+
 ## ROC-AUC
 
 With `ranking_metrics=True` the test rows (positives and negatives) are also scored for ROC-AUC by
@@ -85,6 +109,7 @@ clipping is applied, either of which would turn distinct scores into ties.
 | File | Keys |
 |---|---|
 | `metadata.json`, `eval/<name>/metrics.json` | `ranking_metrics` (model), `ranking_baseline` (most popular), `ranking_protocol`, `roc_auc_metrics` |
+| `eval/<name>/metrics.json` | `ranking_confidence_intervals` (see above), `classification_threshold` |
 | `eval/<name>/predictions.csv` | One row per query: user, `relevant_items`, `sorted_actions` (top-20 items), `action_scores`, `n_candidates` |
 
 `ranking_protocol` records how the numbers were produced. It holds the candidate source

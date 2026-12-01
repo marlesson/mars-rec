@@ -14,6 +14,7 @@ from mars_rec.evaluation import (
     compute_ranking_metrics,
     compute_roc_auc,
     evaluate_rankings,
+    paired_bootstrap_ci,
     positive_mask,
     rank_candidates,
     ranking_metric_names,
@@ -296,6 +297,89 @@ class TestEvaluateRankings:
     def test_misaligned_inputs_raise(self):
         with pytest.raises(ValueError):
             evaluate_rankings(self._queries(), [np.zeros(3)], [_arr(1, 2, 3)], ks=[1])
+
+
+# ---------------------------------------------------------------------------
+# Per-user values, confidence intervals, score samples
+# ---------------------------------------------------------------------------
+
+
+class TestPerUserValues:
+    def test_metric_is_the_mean_of_its_per_user_values(self):
+        # User 1 has two queries (hit, miss) -> 0.5; user 2 one hit -> 1.0.
+        ranked = [_arr(1, 2), _arr(3, 4), _arr(5, 6)]
+        relevant = [_arr(1), _arr(9), _arr(5)]
+        per_user = {}
+        metrics = compute_ranking_metrics(ranked, relevant, ks=[1], users=np.array([1, 1, 2]), per_user=per_user)
+        assert per_user["hit_rate@1"].tolist() == [0.5, 1.0]
+        assert metrics["hit_rate@1"] == pytest.approx(0.75)
+        assert "coverage@1" not in per_user and "gini@1" not in per_user  # list-level, not per user
+        for name, values in per_user.items():
+            assert metrics[name] == pytest.approx(values.mean())
+
+
+class TestPairedBootstrap:
+    def test_interval_brackets_the_mean_and_is_reproducible(self):
+        rng = np.random.default_rng(0)
+        model = {"ndcg@10": rng.random(300)}
+        a = paired_bootstrap_ci(model, n_resamples=500, seed=1)
+        assert a == paired_bootstrap_ci(model, n_resamples=500, seed=1)
+        lo, hi = a["ndcg@10"]["model"]
+        assert lo < model["ndcg@10"].mean() < hi
+        assert set(a["ndcg@10"]) == {"model"}
+
+    def test_pairing_cancels_what_both_share(self):
+        # Huge spread between users, but the model is always 0.01 above the baseline:
+        # a paired interval of the difference is exactly [0.01, 0.01].
+        base = np.random.default_rng(0).random(200) * 10 + 1
+        out = paired_bootstrap_ci({"m@1": base + 0.01}, {"m@1": base}, n_resamples=200)["m@1"]
+        assert out["difference"] == pytest.approx([0.01, 0.01])
+        assert out["model"][1] - out["model"][0] > 0.5  # each interval alone is wide
+        assert out["relative_difference"][0] > 0
+
+    def test_relative_difference_needs_a_positive_baseline(self):
+        out = paired_bootstrap_ci({"m@1": np.ones(50)}, {"m@1": np.zeros(50)}, n_resamples=50)["m@1"]
+        assert "difference" in out and "relative_difference" not in out
+
+    def test_too_few_users_or_no_resamples(self):
+        assert paired_bootstrap_ci({"m@1": np.ones(1)}) == {}
+        assert paired_bootstrap_ci({"m@1": np.ones(10)}, n_resamples=0) == {}
+
+
+class TestEvaluateRankingsExtras:
+    def _setup(self):
+        df = pd.DataFrame({"user": [3, 4, 5], "item": [12, 11, 10], "label": [1.0, 1.0, 1.0]})
+        queries = build_ranking_queries(df, "user", "item", "label")
+        catalog = _arr(10, 11, 12)
+        scores = [np.array([0.1, 0.2, 0.9]), np.array([0.3, 0.8, 0.1]), np.array([0.5, 0.6, 0.7])]
+        history = InteractionHistory.from_interactions(
+            _arr(7, 8, 9), _arr(12, 12, 11), np.array([True, True, True]), n_items=13
+        )
+        return queries, scores, [catalog] * 3, history
+
+    def test_bootstrap_adds_intervals_without_changing_the_ranking(self):
+        queries, scores, candidates, history = self._setup()
+        plain = evaluate_rankings(queries, scores, candidates, ks=[1, 2], history=history)
+        boot = evaluate_rankings(queries, scores, candidates, ks=[1, 2], history=history, n_bootstrap=100)
+        assert plain.confidence_intervals == {} and "confidence_intervals" not in plain.protocol
+        assert [t.tolist() for t in boot.top_items] == [t.tolist() for t in plain.top_items]
+        assert boot.metrics == plain.metrics
+        assert set(boot.confidence_intervals["ndcg@1"]) >= {"model", "baseline", "difference"}
+        assert "coverage@1" not in boot.confidence_intervals
+        assert "100 resamples" in boot.protocol["confidence_intervals"]
+
+    def test_scores_are_split_into_relevant_and_other_candidates(self):
+        queries, scores, candidates, history = self._setup()
+        result = evaluate_rankings(queries, scores, candidates, ks=[1], history=history)
+        # Query items 12, 11, 10 are at positions 2, 1, 0 of the catalog.
+        assert sorted(result.relevant_scores.tolist()) == [0.5, 0.8, 0.9]
+        assert sorted(result.other_scores.tolist()) == [0.1, 0.1, 0.2, 0.3, 0.6, 0.7]
+
+    def test_other_scores_are_capped(self):
+        queries, scores, candidates, history = self._setup()
+        result = evaluate_rankings(queries, scores, candidates, ks=[1], history=history, score_sample_size=2)
+        assert len(result.other_scores) == 2
+        assert len(result.relevant_scores) == 3  # never sampled
 
 
 # ---------------------------------------------------------------------------

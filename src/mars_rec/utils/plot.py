@@ -5,7 +5,7 @@ can either save it (``fig.savefig(...)``) or render inline. The
 training task uses :func:`plot_history`, :func:`plot_scores`,
 :func:`plot_ranking_metrics`, :func:`plot_roc_curve`,
 :func:`plot_precision_recall_curve` and :func:`plot_confusion_matrix`
-to write ``plot_history.jpg``, ``plots/scores.png`` etc. into the run's
+to write ``plot_history.png``, ``plots/scores.png`` etc. into the run's
 output directory.
 
 All figures share one layout and the tokens of :mod:`mars_rec.utils.style`:
@@ -346,37 +346,69 @@ def plot_scores(
     task_id: Optional[str] = None,
     extra_info: Optional[dict] = None,
     score_label: str = "Model score",
+    relevant: Optional[np.ndarray] = None,
 ) -> Figure:
     """Plot the distribution of prediction scores on the test set.
 
+    With ``relevant``, two densities share the axis: the scores of the relevant
+    candidates (blue) and ``scores`` as the other candidates (gray), each with
+    its median, plus the share of (relevant, other) pairs the model orders
+    correctly. Without it, one density of ``scores`` with its mean and median.
+
     Args:
-        scores: Array of prediction scores.
+        scores: Array of prediction scores (the other candidates when ``relevant`` is given).
         model_name: Model class name for the title.
         task_id: Task ID hash for identification.
         extra_info: Dict of extra metadata to show.
         score_label: x-axis label; say what the score is (e.g. ``"Model score (logit)"``).
+        relevant: Scores of the relevant candidates (optional).
     """
     scores = np.asarray(scores, dtype=float).ravel()
+    relevant = None if relevant is None else np.asarray(relevant, dtype=float).ravel()
+    split = relevant is not None and len(relevant) > 0 and len(scores) > 0
 
     fig, header, (ax,) = _figure(1, panel_size=(7.0, 4.0))
     _draw_header(header, "Score distribution", model_name, [_subtitle(task_id, extra_info)])
 
-    _density_histogram(ax, scores, MODEL_COLOR)
+    if not split:
+        _density_histogram(ax, scores, MODEL_COLOR)
+        mean_val = float(np.mean(scores))
+        median_val = float(np.median(scores))
+        ax.axvline(mean_val, color=INK, linestyle="--", linewidth=1.2, label=f"Mean {mean_val:.4g}")
+        ax.axvline(median_val, color=INK_MUTED, linestyle=":", linewidth=1.5, label=f"Median {median_val:.4g}")
+        stats_text = (
+            f"N    {len(scores):,}\nStd  {np.std(scores):.4g}\nMin  {scores.min():.4g}\nMax  {scores.max():.4g}"
+        )
+    else:
+        _density_histogram(ax, scores, REFERENCE_COLOR)
+        _density_histogram(ax, relevant, MODEL_COLOR)
+        for values, color, label in (
+            (relevant, MODEL_COLOR, "Relevant items"),
+            (scores, REFERENCE_COLOR, "Other candidates"),
+        ):
+            median = float(np.median(values))
+            ax.axvline(median, color=color, linestyle="--", linewidth=1.5, label=f"{label} (median {median:.3g})")
+        from sklearn.metrics import roc_auc_score
 
-    mean_val = float(np.mean(scores))
-    median_val = float(np.median(scores))
-    ax.axvline(mean_val, color=INK, linestyle="--", linewidth=1.2, label=f"Mean {mean_val:.4g}")
-    ax.axvline(median_val, color=INK_MUTED, linestyle=":", linewidth=1.5, label=f"Median {median_val:.4g}")
+        labels = np.concatenate([np.ones(len(relevant)), np.zeros(len(scores))])
+        ordered = roc_auc_score(labels, np.concatenate([relevant, scores]))
+        stats_text = (
+            f"{'':<15}{'relevant':>9}{'other':>9}\n"
+            f"{'N':<15}{len(relevant):>9,}{len(scores):>9,}\n"
+            f"{'Median':<15}{np.median(relevant):>9.3g}{np.median(scores):>9.3g}\n"
+            f"{'P(rel > other)':<15}{ordered:>9.3f}"
+        )
 
-    stats_text = f"N    {len(scores):,}\nStd  {np.std(scores):.4g}\nMin  {scores.min():.4g}\nMax  {scores.max():.4g}"
+    # Split view: the relevant density peaks high on the right, so the box goes
+    # under the legend on the left, where the low-score tail leaves room.
     ax.text(
-        0.98,
-        0.96,
+        0.02 if split else 0.98,
+        0.78 if split else 0.96,
         stats_text,
         transform=ax.transAxes,
         fontsize=8.5,
         va="top",
-        ha="right",
+        ha="left" if split else "right",
         bbox=_BOX,
         family="monospace",
         color=INK,
@@ -421,6 +453,7 @@ def plot_ranking_metrics(
     task_id: Optional[str] = None,
     extra_info: Optional[dict] = None,
     baseline_label: str = "Popularity",
+    intervals: Optional[Mapping[str, Mapping[str, Sequence[float]]]] = None,
 ) -> Optional[Figure]:
     """Grouped bars of the model's ``<metric>@k`` values next to a baseline.
 
@@ -431,6 +464,10 @@ def plot_ranking_metrics(
     item per query, ``map`` and ``mrr``) is drawn once. Returns ``None`` when
     ``metrics`` holds no ``<metric>@k`` entries.
 
+    With ``intervals`` (:func:`mars_rec.evaluation.paired_bootstrap_ci`), bars get
+    error bars and the relative difference gets its interval below it; the
+    label is bold when that interval excludes 0.
+
     Args:
         metrics: Model metrics, e.g. ``{"ndcg@10": 0.37, ...}``.
         baseline: Baseline metrics with the same keys (optional).
@@ -438,7 +475,10 @@ def plot_ranking_metrics(
         task_id: Task ID hash for identification.
         extra_info: Dict of extra metadata to show.
         baseline_label: Legend name of the baseline.
+        intervals: Confidence intervals per ``<metric>@k`` (``model``, ``baseline``,
+            ``relative_difference`` as ``[lo, hi]``), optional.
     """
+    intervals = intervals or {}
     model = _metric_families(metrics)
     base = _metric_families(baseline or {})
     if not model:
@@ -452,8 +492,23 @@ def plot_ranking_metrics(
         if not duplicate:
             families.append(family)
 
-    fig, header, axes = _figure(len(families), ncols=4, panel_size=(3.4, 2.9))
-    _draw_header(header, "Ranking metrics", model_name, [_subtitle(task_id, extra_info)])
+    lines = [_subtitle(task_id, extra_info)]
+    if intervals:
+        lines.append(
+            "Error bars: 95% bootstrap interval over users. Labels: model vs "
+            f"{baseline_label.lower()}, bold when the interval of the difference excludes 0."
+        )
+    fig, header, axes = _figure(len(families), ncols=4, panel_size=(3.4, 3.0), header_lines=len(lines))
+    _draw_header(header, "Ranking metrics", model_name, lines)
+
+    def error_bars(ax, xs, values, keys, side):
+        spans = [intervals.get(key, {}).get(side) for key in keys]
+        if not all(spans):
+            return max(values)
+        low = [v - lo for v, (lo, _) in zip(values, spans)]
+        high = [hi - v for v, (_, hi) in zip(values, spans)]
+        ax.errorbar(xs, values, yerr=[low, high], fmt="none", ecolor=INK, elinewidth=1, capsize=2.5, zorder=4)
+        return max(hi for _, hi in spans)
 
     width = 0.38
     for ax, family in zip(axes, families):
@@ -462,8 +517,9 @@ def plot_ranking_metrics(
         has_base = all(k in base.get(family, {}) for k in ks)
         model_vals = [model[family][k] for k in ks]
         offset = width / 2 if has_base else 0
-        bars = ax.bar(x - offset, model_vals, width, color=MODEL_COLOR, edgecolor=SURFACE, linewidth=1, label="Model")
-        top = max(model_vals)
+        keys = [f"{family}@{k}" for k in ks]
+        ax.bar(x - offset, model_vals, width, color=MODEL_COLOR, edgecolor=SURFACE, linewidth=1, label="Model")
+        top = error_bars(ax, x - offset, model_vals, keys, "model")
         if has_base:
             base_vals = [base[family][k] for k in ks]
             ax.bar(
@@ -475,20 +531,34 @@ def plot_ranking_metrics(
                 linewidth=1,
                 label=baseline_label,
             )
-            top = max(top, max(base_vals))
+            top = max(top, error_bars(ax, x + offset, base_vals, keys, "baseline"))
             if family not in _BEYOND_ACCURACY_FAMILIES:
-                for bar, m, b in zip(bars, model_vals, base_vals):
-                    if b > 0:
-                        ax.annotate(
-                            f"{(m - b) / b:+.0%}",
-                            xy=(bar.get_x() + bar.get_width() / 2, bar.get_height()),
-                            xytext=(0, 3),
-                            textcoords="offset points",
-                            ha="center",
-                            fontsize=7.5,
-                            color=INK_MUTED,
-                        )
-        ax.set_ylim(0, top * 1.18 if top > 0 else 1)
+                for xi, key, m, b in zip(x, keys, model_vals, base_vals):
+                    if b <= 0:
+                        continue
+                    text, strong = f"{(m - b) / b:+.0%}", False
+                    span = intervals.get(key, {}).get("relative_difference")
+                    if span:
+                        lo, hi = span
+                        text += f"\n[{lo:+.0%}, {hi:+.0%}]"
+                        strong = lo > 0 or hi < 0
+                    pair_top = max(
+                        [m, b] + [intervals.get(key, {}).get(side, [0, 0])[1] for side in ("model", "baseline")]
+                    )
+                    ax.annotate(
+                        text,
+                        xy=(xi, pair_top),
+                        xytext=(0, 3),
+                        textcoords="offset points",
+                        ha="center",
+                        va="bottom",
+                        fontsize=7,
+                        linespacing=1.1,
+                        color=INK if strong else INK_MUTED,
+                        fontweight="bold" if strong else "normal",
+                    )
+        headroom = 1.35 if intervals and has_base and family not in _BEYOND_ACCURACY_FAMILIES else 1.18
+        ax.set_ylim(0, top * headroom if top > 0 else 1)
         ax.set_xticks(x, [f"@{k}" for k in ks])
         ax.grid(axis="x", visible=False)
         ax.set_title(_display_name(family))
