@@ -234,6 +234,9 @@ TORCH_LOSS_FUNCTIONS = dict(
 
 # Loss functions that require EmbeddingRecommenderLightningModule (pred_emb, target_emb).
 _EMBEDDING_LOSSES = {"infonce", "cosine_similarity", "hardneg_infonce"}
+
+#: Bootstrap resamples behind the test ranking metrics' confidence intervals.
+RANKING_BOOTSTRAP_RESAMPLES = 1000
 TORCH_ACTIVATION_FUNCTIONS = dict(relu=F.relu, selu=F.selu, tanh=torch.tanh, sigmoid=torch.sigmoid, linear=F.linear)
 TORCH_WEIGHT_INIT = dict(lecun_normal=lecun_normal_init, he=he_init, xavier_normal=xavier_normal_)
 TORCH_DROPOUT_MODULES = dict(dropout=nn.Dropout, alpha=nn.AlphaDropout)
@@ -898,7 +901,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
 
         Builds the data loaders and the model, writes ``summary.txt``,
         ``sample_train.csv`` and ``architecture.svg``, runs ``trainer.fit``, then
-        writes ``history.csv`` and ``plot_history.jpg`` and calls
+        writes ``history.csv`` and ``plot_history.png`` and calls
         :meth:`after_fit`, :meth:`evaluate` and the metadata/cleanup steps.
         """
         self._train_start_time = time.time()
@@ -1021,7 +1024,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
             monitor_mode=self.monitor_mode,
         )
         history_fig.savefig(
-            ensure_parent_dir(get_plot_history_path(self.task_dir)),
+            ensure_parent_dir(get_plot_history_path(self.task_dir, legacy=False)),
             dpi=150,
             bbox_inches="tight",
         )
@@ -1264,6 +1267,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
             results["ranking_metrics"] = self._ranking_metrics
             results["ranking_baseline"] = getattr(self, "_ranking_baseline_metrics", {})
             results["ranking_protocol"] = getattr(self, "_ranking_protocol", {})
+            results["ranking_confidence_intervals"] = getattr(self, "_ranking_confidence_intervals", {})
         if hasattr(self, "_roc_auc_metrics"):
             results["roc_auc_metrics"] = self._roc_auc_metrics
         if hasattr(self, "_classification_threshold"):
@@ -1926,9 +1930,10 @@ class SupervisedModelTraining(TorchModelTraining):
             return "Model score (similarity)"
         return "Model score"
 
-    def _plot_scores(self, scores):
+    def _plot_scores(self, scores, relevant=None):
         fig = plot_scores(
             scores,
+            relevant=relevant,
             model_name=self.recommender_module_class.split(".")[-1],
             task_id=self.task_id,
             extra_info=self._plot_metadata(),
@@ -1936,10 +1941,16 @@ class SupervisedModelTraining(TorchModelTraining):
         )
         self._save_figure(fig, "scores")
 
-    def _plot_ranking_metrics(self, metrics: Dict[str, float], baseline: Dict[str, float]) -> None:
+    def _plot_ranking_metrics(
+        self,
+        metrics: Dict[str, float],
+        baseline: Dict[str, float],
+        intervals: Optional[Dict[str, Dict[str, List[float]]]] = None,
+    ) -> None:
         fig = plot_ranking_metrics(
             metrics,
             baseline,
+            intervals=intervals,
             model_name=self.recommender_module_class.split(".")[-1],
             task_id=self.task_id,
             extra_info=self._plot_metadata(),
@@ -2214,8 +2225,12 @@ class SupervisedModelTraining(TorchModelTraining):
         split: str,
         cap_param: str,
         model: Optional[nn.Module] = None,
+        n_bootstrap: int = 0,
     ) -> Tuple[RankingResult, List[Any]]:
-        """Rank the candidates of every query of ``frame`` (:mod:`mars_rec.evaluation` protocol)."""
+        """Rank the candidates of every query of ``frame`` (:mod:`mars_rec.evaluation` protocol).
+
+        ``n_bootstrap`` resamples give the result confidence intervals (0: none).
+        """
         queries, query_rows, provider, candidate_source = self._prepare_ranking_queries(
             frame, sample_size, split, cap_param
         )
@@ -2229,6 +2244,7 @@ class SupervisedModelTraining(TorchModelTraining):
             n_catalog_items=len(self._full_catalog_idx()),
             candidate_source=candidate_source,
             seed=self.seed,
+            n_bootstrap=n_bootstrap,
         )
         return result, scores
 
@@ -2276,8 +2292,13 @@ class SupervisedModelTraining(TorchModelTraining):
             logger.info("ranking_metrics=False: skipping the top-k ranking evaluation")
             return
 
-        result, scores = self._rank_frame(
-            self.test_data_frame, self._ranking_history(), self.sample_size_eval, "test", "sample_size_eval"
+        result, _ = self._rank_frame(
+            self.test_data_frame,
+            self._ranking_history(),
+            self.sample_size_eval,
+            "test",
+            "sample_size_eval",
+            n_bootstrap=RANKING_BOOTSTRAP_RESAMPLES,
         )
         if result.protocol["n_relevant_seen_dropped"]:
             logger.info(
@@ -2286,17 +2307,15 @@ class SupervisedModelTraining(TorchModelTraining):
                 result.protocol["n_queries_dropped"],
             )
 
-        # Score distribution plot: a bounded sample of every ranked score.
-        flat = np.concatenate([np.asarray(s, dtype=np.float32).ravel() for s in scores]) if scores else np.empty(0)
-        if len(flat) > 200_000:
-            flat = np.random.default_rng(self.seed).choice(flat, size=200_000, replace=False)
-        self._plot_scores(flat.tolist())
+        # Score distribution: relevant candidates vs a sample of the others.
+        self._plot_scores(result.other_scores, relevant=result.relevant_scores)
 
         self._ranking_metrics = result.metrics
         self._ranking_baseline_metrics = result.baseline_metrics
         self._ranking_protocol = result.protocol
+        self._ranking_confidence_intervals = result.confidence_intervals
         if result.metrics:
-            self._plot_ranking_metrics(result.metrics, result.baseline_metrics)
+            self._plot_ranking_metrics(result.metrics, result.baseline_metrics, result.confidence_intervals)
         if result.metrics:
             banner("Ranking metrics", logger=logger)
             logger.info("  %-20s %10s %10s", "metric", "model", "popularity")
@@ -2418,6 +2437,7 @@ def _ranking_results(task: "SupervisedModelTraining") -> Dict[str, Any]:
         "ranking_baseline": getattr(task, "_ranking_baseline_metrics", {}),
         "ranking_protocol": getattr(task, "_ranking_protocol", {}),
         "roc_auc_metrics": getattr(task, "_roc_auc_metrics", {}),
+        "ranking_confidence_intervals": getattr(task, "_ranking_confidence_intervals", {}),
     }
     if hasattr(task, "_classification_threshold"):
         results["classification_threshold"] = task._classification_threshold

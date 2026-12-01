@@ -58,7 +58,7 @@ builds the [index mapping](index-mapping.md) and the datasets, then:
    `training/samples/` CSVs;
 2. wraps it in
    [`RecommenderLightningModule`][mars_rec.torch.lightning_module.RecommenderLightningModule] and
-   trains it, writing `model/weights.ckpt`, `training/history.csv` and `training/plot_history.jpg`;
+   trains it, writing `model/weights.ckpt`, `training/history.csv` and `training/plot_history.png`;
 3. plots the test-split classification curves. With `ranking_metrics=True` it also runs the
    [ranking evaluation](evaluation.md): it ranks the full catalog per test query, writes the top-k
    lists to `eval/test/predictions.csv` and computes the ranking metrics, a popularity baseline and

@@ -18,7 +18,7 @@ Every training run writes to `$OUTPUT_PATH/models/SupervisedModelTraining/result
 │   └── summary.txt                  # Layer / parameter summary
 ├── training/                        # How the model was trained
 │   ├── history.csv                  # Per-epoch metrics
-│   ├── plot_history.jpg             # Training curves; the dashed line is the epoch the checkpoint kept
+│   ├── plot_history.png             # Training curves; the dashed line is the epoch the checkpoint kept
 │   ├── lightning_logs/metrics.csv   # Raw per-step metrics
 │   └── samples/
 │       ├── sample_train.csv         # 100 training rows (after indexing)
@@ -26,7 +26,7 @@ Every training run writes to `$OUTPUT_PATH/models/SupervisedModelTraining/result
 │       └── sample_train_scores.csv  # Model logits for those rows
 └── eval/                            # One sub-directory per evaluation
     ├── test/                        # Post-training evaluation on the original test split
-    │   ├── metrics.json             # Point-wise, ranking (+ baseline, protocol), ROC-AUC metrics, classification_threshold
+    │   ├── metrics.json             # Point-wise, ranking (+ baseline, protocol, confidence intervals), ROC-AUC, classification_threshold
     │   ├── predictions.csv          # Top-k items per ranking query (ranking_metrics=True)
     │   └── plots/
     │       ├── scores.png           # Score distribution of the ranked candidates (ranking_metrics=True)
@@ -44,7 +44,7 @@ Every figure shares one layout and palette (`mars_rec.utils.style`, also used by
 main parameters; blue for train and for the model, red for validation, gray for every reference
 (a baseline, a random classifier, a mean).
 
-- **`plot_history.jpg`**: one panel per training metric with its validation curve. A
+- **`plot_history.png`** (`plot_history.jpg` in runs before 0.3): one panel per training metric with its validation curve. A
   `monitor_metric` that only exists on validation (`val_ndcg@10`) gets its own panel, first. The
   dashed line in every panel, and the ring on the monitored curve, mark the epoch the checkpoint
   kept (best `monitor_metric` for `monitor_mode`), the same epoch as `metadata.json`
@@ -52,9 +52,15 @@ main parameters; blue for train and for the model, red for validation, gray for 
 - **`ranking_metrics.png`**: grouped bars, model next to the popularity baseline, one panel per
   metric family and one pair of bars per `k`. Accuracy panels label the relative difference to
   the baseline. A family equal to an earlier one at every `k` (`recall` and `hit_rate` with one
-  relevant item per query, `map` and `mrr`) is drawn once.
-- **`scores.png`**: the raw `recommendation_score` of the ranked candidates. The x-axis says what
-  it is: a logit for `bce_logits`, `bpr`, `ce`, ..., a probability for `bce`.
+  relevant item per query, `map` and `mrr`) is drawn once. Error bars are the 95% bootstrap
+  intervals over users (`ranking_confidence_intervals` in `metrics.json`, see
+  [Confidence intervals](evaluation.md#confidence-intervals)); each relative difference has its own
+  interval below it, in bold when that interval excludes 0.
+- **`scores.png`**: the raw `recommendation_score` of the ranked candidates, as two densities: the
+  relevant items (blue) and a sample of up to 200,000 other candidates (gray), with their medians and
+  `P(rel > other)`, the share of (relevant, other) pairs, pooled over all queries, that the model
+  orders correctly. The x-axis says what the score is: a logit for `bce_logits`, `bpr`, `ce`, ..., a
+  probability for `bce`.
 - **`confusion_matrix.png`, `roc_curve.png`, `precision_recall_curve.png`**: one operating
   threshold for all three, chosen on the **validation** split (maximum of TPR - FPR, which does
   not depend on the class balance) and saved in `metrics.json` as

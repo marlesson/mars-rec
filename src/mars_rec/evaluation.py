@@ -55,6 +55,17 @@ none are available. :func:`evaluate_rankings` also scores a
 **most-popular baseline** on the same queries and candidates, which gives
 the model's numbers a reference point.
 
+Confidence intervals
+--------------------
+
+With ``n_bootstrap > 0``, :func:`evaluate_rankings` adds percentile
+confidence intervals for every per-user metric (accuracy, ``avg_popularity``,
+``novelty``) by resampling **users** with replacement
+(:func:`paired_bootstrap_ci`). Model and baseline are resampled with the
+same users, so the interval of their difference accounts for the users
+both find easy or hard. ``coverage`` and ``gini`` describe the whole set of
+lists, not a user, and get no interval.
+
 ROC-AUC
 -------
 
@@ -301,6 +312,13 @@ def _gini(counts: np.ndarray) -> float:
     return float(((2 * index - n - 1) * x).sum() / (n * total))
 
 
+def _user_values(values: np.ndarray, users: Optional[np.ndarray]) -> np.ndarray:
+    """One value per user (mean over that user's queries, users in sorted order); per query without ``users``."""
+    if users is None or len(values) == 0:
+        return np.asarray(values, dtype=np.float64)
+    return pd.Series(values).groupby(users).mean().to_numpy(dtype=np.float64)
+
+
 def _user_mean(values: np.ndarray, users: Optional[np.ndarray]) -> float:
     if len(values) == 0:
         return 0.0
@@ -317,6 +335,7 @@ def compute_ranking_metrics(
     n_catalog_items: Optional[int] = None,
     item_popularity: Optional[np.ndarray] = None,
     n_popularity_users: int = 0,
+    per_user: Optional[Dict[str, np.ndarray]] = None,
 ) -> Dict[str, float]:
     """Accuracy and beyond-accuracy metrics for top-k lists (see module docstring).
 
@@ -327,6 +346,9 @@ def compute_ranking_metrics(
     :param n_catalog_items: Catalog size for ``coverage`` / ``gini``; defaults to the distinct recommended items.
     :param item_popularity: ``popularity[item_idx]``; enables ``avg_popularity`` and ``novelty``.
     :param n_popularity_users: Normaliser for ``novelty`` (users behind ``item_popularity``).
+    :param per_user: When given, filled with one array per per-user metric (``"ndcg@10"``,
+        ...; not ``coverage`` / ``gini``): the value of each user, users in sorted order
+        (one value per query without ``users``). The metric is the mean of that array.
     :returns: ``{"<metric>@<k>": value}``. Empty when there are no queries.
     """
     if len(ranked) != len(relevant):
@@ -363,6 +385,12 @@ def compute_ranking_metrics(
         top_novelty = np.where(top >= 0, -np.log2(np.maximum(top_pop, 1.0) / denom), np.nan)
 
     results: Dict[str, float] = {}
+
+    def put(name: str, values: np.ndarray) -> None:
+        results[name] = _user_mean(values, users)
+        if per_user is not None:
+            per_user[name] = _user_values(values, users)
+
     for k in ks:
         h = hits[:, :k]
         n_hits = h.sum(axis=1)
@@ -373,12 +401,12 @@ def compute_ranking_metrics(
         rr = np.where(first > 0, 1.0 / np.maximum(first, 1), 0.0)
         ap = (precision_at_rank[:, :k] * h).sum(axis=1) / ideal_k
 
-        results[f"ndcg@{k}"] = _user_mean(dcg / ideal_dcg[ideal_k - 1], users)
-        results[f"hit_rate@{k}"] = _user_mean((n_hits > 0).astype(np.float64), users)
-        results[f"precision@{k}"] = _user_mean(n_hits / k, users)
-        results[f"recall@{k}"] = _user_mean(n_hits / n_relevant, users)
-        results[f"mrr@{k}"] = _user_mean(rr, users)
-        results[f"map@{k}"] = _user_mean(ap, users)
+        put(f"ndcg@{k}", dcg / ideal_dcg[ideal_k - 1])
+        put(f"hit_rate@{k}", (n_hits > 0).astype(np.float64))
+        put(f"precision@{k}", n_hits / k)
+        put(f"recall@{k}", n_hits / n_relevant)
+        put(f"mrr@{k}", rr)
+        put(f"map@{k}", ap)
 
         top_k = top[:, :k]
         recommended = top_k[top_k >= 0]
@@ -388,10 +416,67 @@ def compute_ranking_metrics(
         results[f"gini@{k}"] = _gini(np.concatenate([exposure, np.zeros(catalog - len(exposure))]))
 
         if item_popularity is not None:
-            results[f"avg_popularity@{k}"] = _user_mean(np.nan_to_num(np.nanmean(top_pop[:, :k], axis=1)), users)
-            results[f"novelty@{k}"] = _user_mean(np.nan_to_num(np.nanmean(top_novelty[:, :k], axis=1)), users)
+            put(f"avg_popularity@{k}", np.nan_to_num(np.nanmean(top_pop[:, :k], axis=1)))
+            put(f"novelty@{k}", np.nan_to_num(np.nanmean(top_novelty[:, :k], axis=1)))
 
     return results
+
+
+def paired_bootstrap_ci(
+    model: Dict[str, np.ndarray],
+    baseline: Optional[Dict[str, np.ndarray]] = None,
+    n_resamples: int = 1000,
+    level: float = 0.95,
+    seed: int = 0,
+) -> Dict[str, Dict[str, List[float]]]:
+    """Percentile bootstrap intervals of per-user metrics, paired between model and baseline.
+
+    Each resample draws users with replacement and uses the **same** users for
+    the model and the baseline, so the interval of their difference is paired.
+
+    :param model: ``{"<metric>@<k>": values}``, one value per user (see
+        ``compute_ranking_metrics(per_user=...)``); all arrays share the user order.
+    :param baseline: The baseline's arrays for the same users (optional).
+    :param n_resamples: Bootstrap resamples.
+    :param level: Confidence level, e.g. ``0.95``.
+    :param seed: Seed of the resampling (its own generator; global RNGs are untouched).
+    :returns: ``{"<metric>@<k>": {"model": [lo, hi], "baseline": [lo, hi],
+        "difference": [lo, hi], "relative_difference": [lo, hi]}}``. Baseline entries
+        appear when ``baseline`` has the metric; ``relative_difference`` (model / baseline - 1)
+        when the baseline is positive in every resample. Empty with fewer than 2 users.
+    """
+    keys = [k for k, v in model.items() if len(v) >= 2]
+    if not keys or n_resamples <= 0:
+        return {}
+    n_users = len(model[keys[0]])
+    keys = [k for k in keys if len(model[k]) == n_users]
+    paired = [k for k in keys if baseline is not None and k in baseline and len(baseline[k]) == n_users]
+
+    values = np.vstack([model[k] for k in keys] + [baseline[k] for k in paired])  # [metrics, users]
+    means = np.empty((values.shape[0], n_resamples))
+    rng = np.random.default_rng(seed)
+    chunk = max(1, min(n_resamples, 4_000_000 // n_users))
+    for start in range(0, n_resamples, chunk):
+        size = min(chunk, n_resamples - start)
+        counts = rng.multinomial(n_users, np.full(n_users, 1.0 / n_users), size=size)  # [size, users]
+        means[:, start : start + size] = values @ counts.T / n_users
+
+    tail = (1.0 - level) / 2.0 * 100.0
+
+    def interval(samples: np.ndarray) -> List[float]:
+        lo, hi = np.percentile(samples, [tail, 100.0 - tail])
+        return [float(lo), float(hi)]
+
+    out: Dict[str, Dict[str, List[float]]] = {}
+    for i, key in enumerate(keys):
+        out[key] = {"model": interval(means[i])}
+    for j, key in enumerate(paired):
+        m, b = means[keys.index(key)], means[len(keys) + j]
+        out[key]["baseline"] = interval(b)
+        out[key]["difference"] = interval(m - b)
+        if np.all(b > 0):
+            out[key]["relative_difference"] = interval(m / b - 1.0)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -410,6 +495,11 @@ class RankingResult:
     :ivar top_items: Model top-``max(ks)`` item indices per evaluated query.
     :ivar top_scores: Scores of ``top_items``.
     :ivar n_candidates: Candidates ranked per evaluated query (after removing seen items).
+    :ivar confidence_intervals: :func:`paired_bootstrap_ci` of the model vs the baseline
+        (empty unless ``n_bootstrap > 0``).
+    :ivar relevant_scores: Model score of every relevant candidate.
+    :ivar other_scores: Model scores of the other candidates, a uniform sample (with
+        replacement) of at most ``score_sample_size`` (seen items excluded, as in the ranking).
     """
 
     metrics: Dict[str, float]
@@ -419,6 +509,9 @@ class RankingResult:
     top_items: List[np.ndarray]
     top_scores: List[np.ndarray]
     n_candidates: np.ndarray
+    confidence_intervals: Dict[str, Dict[str, List[float]]] = field(default_factory=dict)
+    relevant_scores: np.ndarray = field(default_factory=lambda: np.empty(0))
+    other_scores: np.ndarray = field(default_factory=lambda: np.empty(0))
 
 
 def evaluate_rankings(
@@ -430,6 +523,8 @@ def evaluate_rankings(
     n_catalog_items: Optional[int] = None,
     candidate_source: str = "full_catalog",
     seed: int = 0,
+    n_bootstrap: int = 0,
+    score_sample_size: int = 200_000,
 ) -> RankingResult:
     """Rank every query's candidates and compute model + baseline metrics.
 
@@ -442,7 +537,10 @@ def evaluate_rankings(
     :param n_catalog_items: Catalog size (for coverage / gini).
     :param candidate_source: Label recorded in the protocol (``full_catalog``,
         ``available_items`` or the candidate provider's name).
-    :param seed: Seed of the random tie-break.
+    :param seed: Seed of the random tie-break (and of the bootstrap and score sample,
+        each with its own generator, so they never change the ranking).
+    :param n_bootstrap: Bootstrap resamples for the confidence intervals; ``0`` skips them.
+    :param score_sample_size: Cap on :attr:`RankingResult.other_scores`.
     """
     if not (len(queries) == len(scores) == len(candidates)):
         raise ValueError("queries, scores and candidates must be aligned")
@@ -462,6 +560,10 @@ def evaluate_rankings(
     n_candidates: List[int] = []
     n_relevant_total = 0
     n_relevant_seen = 0
+    relevant_scores: List[np.ndarray] = []
+    other_scores: List[np.ndarray] = []
+    score_rng = np.random.default_rng(seed + 2)
+    per_query_cap = max(1, -(-score_sample_size // max(len(queries), 1)))
 
     for q in range(len(queries)):
         cand = np.asarray(candidates[q], dtype=np.int64)
@@ -480,6 +582,12 @@ def evaluate_rankings(
             continue
 
         items, item_scores = rank_candidates(score, cand, max_k, rng)
+        is_relevant = np.isin(cand, rel)
+        relevant_scores.append(np.asarray(score[is_relevant], dtype=np.float64))
+        others = np.asarray(score[~is_relevant], dtype=np.float64)
+        if len(others) > per_query_cap:  # sampled with replacement: O(cap), not O(candidates)
+            others = others[score_rng.integers(0, len(others), size=per_query_cap)]
+        other_scores.append(others)
         keep.append(q)
         relevant.append(rel)
         top_items.append(items)
@@ -497,8 +605,22 @@ def evaluate_rankings(
         item_popularity=popularity,
         n_popularity_users=history.n_users if history is not None else 0,
     )
-    metrics = compute_ranking_metrics(top_items, relevant, **metric_kwargs)
-    baseline = compute_ranking_metrics(baseline_items, relevant, **metric_kwargs) if popularity is not None else {}
+    model_per_user: Dict[str, np.ndarray] = {}
+    baseline_per_user: Dict[str, np.ndarray] = {}
+    metrics = compute_ranking_metrics(top_items, relevant, per_user=model_per_user, **metric_kwargs)
+    baseline = (
+        compute_ranking_metrics(baseline_items, relevant, per_user=baseline_per_user, **metric_kwargs)
+        if popularity is not None
+        else {}
+    )
+    intervals = (
+        paired_bootstrap_ci(model_per_user, baseline_per_user or None, n_resamples=n_bootstrap, seed=seed)
+        if n_bootstrap > 0
+        else {}
+    )
+    other = np.concatenate(other_scores) if other_scores else np.empty(0)
+    if len(other) > score_sample_size:
+        other = other[score_rng.integers(0, len(other), size=score_sample_size)]
 
     n_cand = np.asarray(n_candidates, dtype=np.int64)
     protocol = {
@@ -517,6 +639,10 @@ def evaluate_rankings(
         "avg_candidates": float(n_cand.mean()) if len(n_cand) else 0.0,
         "n_catalog_items": int(n_catalog_items) if n_catalog_items else None,
     }
+    if intervals:
+        protocol["confidence_intervals"] = (
+            f"95% percentile bootstrap over users, model and baseline paired ({n_bootstrap} resamples, seed={seed})"
+        )
     return RankingResult(
         metrics=metrics,
         baseline_metrics=baseline,
@@ -525,6 +651,9 @@ def evaluate_rankings(
         top_items=top_items,
         top_scores=top_scores,
         n_candidates=n_cand,
+        confidence_intervals=intervals,
+        relevant_scores=np.concatenate(relevant_scores) if relevant_scores else np.empty(0),
+        other_scores=other,
     )
 
 
