@@ -129,3 +129,47 @@ def test_task_id_matches_an_actual_run(tmp_path):
     assert [p.name for p in results.iterdir()] == [before["task_id"]]
     assert after["task_id"] == before["task_id"] and after["complete"] is True
     assert json.loads((results / before["task_id"] / "params.json").read_text())["seed"] == 7
+
+
+def test_json_output_is_parseable_with_run_references(tmp_path):
+    """Logs go to stderr: resolving a ``${run:}`` reference loads Luigi's config, which logs (#86)."""
+    model = '\nrecommender_module_class = "examples.synthetic.model.SyntheticMF"\n'
+    (tmp_path / "base.toml").write_text('project = "examples.synthetic.config.synthetic"' + model)
+    (tmp_path / "dep.toml").write_text(
+        'project = "examples.synthetic.config.synthetic"'
+        + model
+        + '[recommender_extra_params]\nbase_task_dir = "${run:base.toml}"\n'
+    )
+    env = {**os.environ, "OUTPUT_PATH": str(tmp_path), "PYTHONPATH": f"{ROOT / 'src'}{os.pathsep}{ROOT}"}
+    proc = subprocess.run(
+        [sys.executable, "-m", "mars_rec.cli", "task-id", "--config", str(tmp_path / "dep.toml"), "--json"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    out = json.loads(proc.stdout)  # nothing but the JSON on stdout
+    assert out["run_references"]["base"]["complete"] is False
+    assert " : INFO : " in proc.stderr  # the log lines still reach the terminal
+
+
+def test_logging_defaults_to_stderr():
+    import logging
+
+    from mars_rec.utils.logging import setup_logging
+
+    root = logging.getLogger()
+    saved = list(root.handlers)
+    try:
+        setup_logging(force=True)
+        (handler,) = root.handlers
+        assert handler.stream is sys.stderr
+        setup_logging(force=True, stream=sys.stdout)
+        assert root.handlers[0].stream is sys.stdout
+    finally:
+        for h in list(root.handlers):
+            root.removeHandler(h)
+        for h in saved:
+            root.addHandler(h)
