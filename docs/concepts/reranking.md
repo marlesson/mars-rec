@@ -112,9 +112,11 @@ mapping or a list of [`RerankConfig`][mars_rec.reranking.RerankConfig].
 next. The [`RerankContext`][mars_rec.reranking.RerankContext] holds:
 
 - `item_attributes`: `{column: values}` with `values[item_idx]` the item's value, for the columns the
-  reranker lists in `required_item_columns()`. They are read from the run's split CSVs (and the
-  metadata CSV) next to the item column, so they do not need to be model inputs. String values that
-  hold a list (`"[0.1, 0.2]"`) are parsed as vectors;
+  reranker lists in `required_item_columns()`. They are read from the run's split CSVs and then the
+  metadata CSV, next to the item column, so they do not need to be model inputs. The first non-empty
+  value of an item wins. This is the same reader as the evaluation's `ranking_item_group_column`.
+  String values that hold a list are parsed. Numeric lists (`"[0.1, 0.2]"`) become float vectors, and
+  other lists (`"['SciFi', 'Horror']"`) stay Python lists, for example multi-label groups;
 - `rng`: a `numpy.random.Generator` seeded with the run's `seed`, so random rerankers are
   reproducible;
 - `n_items` and `catalog`.
@@ -125,7 +127,7 @@ next. The [`RerankContext`][mars_rec.reranking.RerankContext] holds:
 |---|---|---|
 | [`IdentityReranker`][mars_rec.reranking.IdentityReranker] | — | Keeps the model's order (a sanity check). |
 | [`MMRReranker`][mars_rec.reranking.MMRReranker] | `similarity_column`, `lambda_=0.7` | Maximal marginal relevance: greedily picks `λ·rel − (1−λ)·max sim` to the items already picked. Cosine similarity for vector columns, equality for categorical ones. |
-| [`ExposureControllerReranker`][mars_rec.reranking.ExposureControllerReranker] | `group_column`, `target="uniform"`, `strength=1.0` | Stateful, FairCo-style proportional controller: boosts groups whose share of the served exposure (DCG weights) is below `target` (`uniform`, `catalog` or `{group: weight}`). |
+| [`ExposureControllerReranker`][mars_rec.reranking.ExposureControllerReranker] | `group_column`, `target="uniform"`, `strength=1.0`, `group_aggregate="mean"` | Stateful, FairCo-style proportional controller: boosts groups whose share of the served exposure (DCG weights) is below `target` (`uniform`, `catalog` or `{group: weight}`). Groups are parsed like the evaluation's ([`ItemGroups.from_values`][mars_rec.evaluation.ItemGroups.from_values]), so labels, multi-label membership and the `catalog` target match `ranking_item_group_column`. A multi-label item counts for each of its groups. Its boost is the mean (or `max`) of its groups' errors. |
 
 `rel` is the model score min-max normalised within the query.
 

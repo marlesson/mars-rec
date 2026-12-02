@@ -200,60 +200,63 @@ class MMRReranker(Reranker):
 class ExposureControllerReranker(Reranker):
     """Proportional exposure controller over a stream of queries (FairCo-style; Morik et al., SIGIR 2020).
 
-    Items belong to groups (one value of ``group_column`` per item; items without
-    a value are left alone). The reranker keeps the exposure already served to
-    each group (``1 / log2(rank + 1)`` per served position) and, for the next
-    query, ranks by::
+    Items belong to groups: the value(s) of ``group_column`` per item, parsed like the
+    evaluation's ``ranking_item_group_column``
+    (:meth:`mars_rec.evaluation.ItemGroups.from_values`), so labels, multi-label
+    membership and the ``catalog`` target are the evaluation's. Items without a value
+    are left alone. The reranker keeps the exposure already served to each group
+    (``1 / log2(rank + 1)`` per served position; a multi-label item counts for each of
+    its groups, as in the exposure metrics) and, for the next query, ranks by::
 
-        rel(i) + strength · (w_g(i) − x_g(i))
+        rel(i) + strength · agg_{g ∈ groups(i)} (w_g − x_g)
 
     with ``rel`` the scores min-max normalised within the query, ``x`` the groups'
-    share of the exposure served so far and ``w`` the target share. Groups below
-    their target move up until the served exposure follows ``w``. Stateful: the
-    evaluation replays queries in stream order and calls :meth:`observe`.
+    share of the exposure served so far, ``w`` the target share and ``agg`` the mean
+    (or max) over the item's groups. Groups below their target move up until the
+    served exposure follows ``w``. Stateful: the evaluation replays queries in stream
+    order and calls :meth:`observe`.
 
-    :param group_column: Item column holding each item's group.
-    :param target: ``"uniform"``, ``"catalog"`` (each group's share of the catalogue)
-        or weights ``{group: weight}``.
+    :param group_column: Item column holding each item's group (or list of groups).
+    :param target: ``"uniform"``, ``"catalog"`` (each group's share of the catalogue
+        memberships) or weights ``{group: weight}``.
     :param strength: Gain of the controller (0 = the model's order).
+    :param group_aggregate: How a multi-label item's boost combines its groups' errors:
+        ``"mean"`` (default) or ``"max"``. Single-label items are unaffected.
     """
 
     stateful = True
 
-    def __init__(self, group_column: str, target: Any = "uniform", strength: float = 1.0) -> None:
+    def __init__(
+        self, group_column: str, target: Any = "uniform", strength: float = 1.0, group_aggregate: str = "mean"
+    ) -> None:
         if strength < 0:
             raise ValueError(f"strength must be >= 0, got {strength}")
+        if group_aggregate not in ("mean", "max"):
+            raise ValueError(f"group_aggregate must be 'mean' or 'max', got {group_aggregate!r}")
         self.group_column = group_column
         self.target = target
         self.strength = float(strength)
+        self.group_aggregate = group_aggregate
 
     def required_item_columns(self) -> List[str]:
         return [self.group_column]
 
     def reset(self, context: RerankContext) -> None:
+        from mars_rec.evaluation import ItemGroups
+
         super().reset(context)
-        values = context.attribute(self.group_column)
-        known = [v is not None and not (isinstance(v, float) and np.isnan(v)) for v in values]
-        labels = sorted({str(v) for v, k in zip(values, known) if k})
-        if not labels:
-            raise ValueError(f"ExposureControllerReranker: no item has a value in {self.group_column!r}")
-        position = {label: g for g, label in enumerate(labels)}
-        self._labels = labels
-        self._item_group = np.array([position[str(v)] if k else -1 for v, k in zip(values, known)], dtype=np.int64)
-        catalog = context.catalog if context.catalog is not None else np.arange(context.n_items)
-        if isinstance(self.target, str) and self.target == "uniform":
-            weights = np.ones(len(labels))
-        elif isinstance(self.target, str) and self.target == "catalog":
-            groups = self._item_group[catalog]
-            weights = np.bincount(groups[groups >= 0], minlength=len(labels)).astype(np.float64)
-        elif isinstance(self.target, Mapping):
-            weights = np.array([float(self.target.get(label, 0.0)) for label in labels])
-        else:
+        if not (isinstance(self.target, Mapping) or self.target in ("uniform", "catalog")):
             raise ValueError(f"target must be 'uniform', 'catalog' or {{group: weight}}, got {self.target!r}")
-        if weights.sum() <= 0:
-            raise ValueError("the target weights must not all be zero")
-        self._target = weights / weights.sum()
-        self._exposure = np.zeros(len(labels))
+        catalog = context.catalog if context.catalog is not None else np.arange(context.n_items)
+        try:
+            groups = ItemGroups.from_values(context.attribute(self.group_column), target=self.target, catalog=catalog)
+        except ValueError as e:
+            raise ValueError(f"ExposureControllerReranker ({self.group_column!r}): {e}") from e
+        self._labels = groups.labels
+        self._membership = groups.membership
+        self._n_groups = self._membership.sum(axis=1)
+        self._target = groups.target
+        self._exposure = np.zeros(len(self._labels))
 
     @property
     def exposure_share(self) -> np.ndarray:
@@ -261,19 +264,23 @@ class ExposureControllerReranker(Reranker):
         total = self._exposure.sum()
         return self._exposure / total if total > 0 else self._target.copy()
 
+    def _boost(self, items: np.ndarray) -> np.ndarray:
+        member = self._membership[items]
+        error = self._target - self.exposure_share
+        if self.group_aggregate == "max":
+            boost = np.where(member > 0, error[None, :], -np.inf).max(axis=1)
+            return np.where(np.isfinite(boost), boost, 0.0)
+        return member @ error / np.maximum(self._n_groups[items], 1.0)
+
     def rerank(self, query: RerankQuery, n: int) -> np.ndarray:
         n = min(n, len(query.candidates))
-        groups = self._item_group[np.asarray(query.candidates, dtype=np.int64)]
-        error = self._target - self.exposure_share
-        boost = np.where(groups >= 0, error[np.maximum(groups, 0)], 0.0)
-        adjusted = _relevance(query.scores) + self.strength * boost
+        adjusted = _relevance(query.scores) + self.strength * self._boost(np.asarray(query.candidates, dtype=np.int64))
         return np.argsort(-adjusted, kind="stable")[:n]
 
     def observe(self, served_items: np.ndarray) -> None:
-        groups = self._item_group[np.asarray(served_items, dtype=np.int64)]
-        weights = 1.0 / np.log2(np.arange(len(groups)) + 2.0)
-        keep = groups >= 0
-        self._exposure += np.bincount(groups[keep], weights=weights[keep], minlength=len(self._labels))
+        member = self._membership[np.asarray(served_items, dtype=np.int64)]
+        weights = 1.0 / np.log2(np.arange(len(member)) + 2.0)
+        self._exposure += weights @ member
 
 
 def load_reranker(path_or_instance: Any, params: Optional[Mapping[str, Any]] = None) -> Reranker:

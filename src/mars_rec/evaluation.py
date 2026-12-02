@@ -75,7 +75,7 @@ one-vs-rest ROC-AUC over softmax probabilities for ``[N, C]`` logits.
 """
 
 from __future__ import annotations
-
+import ast
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -580,6 +580,57 @@ class ItemGroups:
         if position_weight not in POSITION_WEIGHTS:
             raise ValueError(f"position_weight must be one of {POSITION_WEIGHTS}, got {position_weight!r}")
         return cls(membership, labels, resolve_group_target(target, membership, labels, catalog), position_weight)
+
+    @classmethod
+    def from_values(
+        cls,
+        values: Sequence[Any],
+        target: Any = "uniform",
+        catalog: Optional[np.ndarray] = None,
+        position_weight: str = "uniform",
+    ) -> "ItemGroups":
+        """Build from one raw value per item index (:func:`parse_group_labels` for each).
+
+        The single parser of item groups: the evaluation's exposure metrics and the
+        group-aware rerankers both use it, so labels (sorted raw values), multi-label
+        membership and the ``catalog`` target are identical.
+
+        :param values: ``values[item_idx]``: the item's group value(s); ``None`` = no group.
+        :param target: See :meth:`from_assignment`.
+        :param catalog: See :meth:`from_assignment`.
+        :param position_weight: See :meth:`from_assignment`.
+        """
+        per_item = [parse_group_labels(v) for v in values]
+        labels = sorted({label for item_labels in per_item for label in item_labels})
+        if not labels:
+            raise ValueError("no item has a group value")
+        position = {label: g for g, label in enumerate(labels)}
+        membership = np.zeros((len(per_item), len(labels)), dtype=np.float64)
+        for idx, item_labels in enumerate(per_item):
+            if item_labels:
+                membership[idx, [position[label] for label in item_labels]] = 1.0
+        return cls.from_assignment(
+            membership=membership, labels=labels, target=target, catalog=catalog, position_weight=position_weight
+        )
+
+
+def parse_group_labels(value: Any) -> List[str]:
+    """Group labels of one item's raw value: ``[]`` when missing, several for a list.
+
+    A list / tuple / array, or a string holding a Python list (``"['SciFi', 'Horror']"``),
+    gives one label per element (multi-label membership); any other value gives
+    ``[str(value)]``. ``None`` and NaN give ``[]`` (no group).
+    """
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return []
+    if isinstance(value, str) and value.lstrip().startswith("[") and value.rstrip().endswith("]"):
+        try:
+            value = ast.literal_eval(value)
+        except (ValueError, SyntaxError):
+            pass
+    if isinstance(value, (list, tuple, np.ndarray)):
+        return list(dict.fromkeys(str(v) for v in value))
+    return [str(value)]
 
 
 def resolve_group_target(
