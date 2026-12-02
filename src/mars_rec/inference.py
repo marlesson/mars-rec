@@ -88,7 +88,9 @@ def load_trained_model(
     params = get_params(task_dir)
     project_path = params["project"]
     module_class_path = params["recommender_module_class"]
-    extra_params = params.get("recommender_extra_params", {})
+    from mars_rec.run_config import resolve_run_placeholders
+
+    extra_params = resolve_run_placeholders(params.get("recommender_extra_params", {}), params.get("run_references"))
 
     # --- project config ---
     project_config: ProjectConfig = deepcopy(load_attr(project_path, ProjectConfig))

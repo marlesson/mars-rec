@@ -879,6 +879,11 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         description="Should be like mars_rec.model.base_model.LogisticRegression",
     )
     recommender_extra_params: Dict[str, Any] = luigi.DictParameter(default={})
+    # Runs this run depends on (``${run:...}`` references of a run file, resolved by
+    # :func:`mars_rec.run_config.resolve_run_references`): ``{key: {"task_family", "task_id",
+    # "params"}}``. They are required (trained first or reused) and their directories replace
+    # the ``run-ref://<key>`` placeholders of ``recommender_extra_params``.
+    run_references: Dict[str, Any] = luigi.DictParameter(default={})
 
     device: str = luigi.ChoiceParameter(choices=["cpu", "cuda", "mps"], default=DEFAULT_DEVICE)
 
@@ -928,6 +933,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         "monitor_constraint",
         "negative_pairing",
         "negatives_per_positive",
+        "run_references",
     ) + SPLIT_STRATEGY_PARAMS
 
     # Negative layout of negative-sampling datasets. ``random``: negatives take random context
@@ -1017,7 +1023,41 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
 
     @property
     def all_recommender_extra_params(self) -> Dict[str, Any]:
-        return self.recommender_extra_params
+        """``recommender_extra_params`` with ``run-ref://<key>`` placeholders replaced by run directories."""
+        from mars_rec.run_config import resolve_run_placeholders
+
+        return resolve_run_placeholders(self.recommender_extra_params, self.run_references)
+
+    def referenced_tasks(self) -> List[luigi.Task]:
+        """The runs of ``run_references``, rebuilt with every significant parameter explicit.
+
+        Insignificant parameters (device, resume, ...) follow this run.
+
+        :raises ValueError: when a rebuilt run's task id differs from the recorded one (the
+            task class changed its parameters since the reference was resolved).
+        """
+        from mars_rec.run_config import build_task
+
+        tasks = []
+        declared = dict(type(self).get_params())
+        for key, ref in (self.run_references or {}).items():
+            if ref["task_family"] != type(self).get_task_family():
+                raise ValueError(
+                    f"run reference {key!r} is a {ref['task_family']} run; this run is a {type(self).get_task_family()}"
+                )
+            config = {name: declared[name].parse(value) for name, value in ref["params"].items() if name in declared}
+            task = build_task(type(self), config, inherit_from=self)
+            if task.task_id != ref["task_id"]:
+                raise ValueError(
+                    f"run reference {key!r}: the referenced run rebuilds as {task.task_id}, "
+                    f"not the recorded {ref['task_id']}. Re-resolve the run file."
+                )
+            tasks.append(task)
+        return tasks
+
+    def _requires(self):
+        """The data preparation (``requires``, what :meth:`input` returns) plus the referenced runs."""
+        return super()._requires() + self.referenced_tasks()
 
     def create_module(self) -> nn.Module:
         """Instantiate the model (``recommender_module_class``).

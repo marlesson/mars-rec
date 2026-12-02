@@ -41,7 +41,7 @@ MARS-Rec is a framework for training deep learning models for recommendation sys
 src/mars_rec/          # Framework source code (the only installable package)
   meta_config.py            # ProjectConfig, Column, IOType — central definitions
   cli.py                    # CLI (Click): "run supervised", "run data", "task-id", "sweep", "list", "results", "compare", "predict", "evaluate", "export", "visualize"
-  run_config.py             # Run files (.toml/.yaml/.json) → validated task params / Luigi config section (`run supervised --config`)
+  run_config.py             # Run files (.toml/.yaml/.json) → validated task params / Luigi config section (`run supervised --config`); `${run:file}` references to other runs
   filtering.py              # CandidateProvider / CandidateFilter — inference-time candidate pools
   inference.py              # Standalone inference + evaluation (run_inference, run_evaluate)
   export.py                 # export_model — torch.export / TorchScript / ONNX + export.json manifest (`mars-rec export`)
@@ -247,7 +247,7 @@ The CLI exposes eleven commands rooted at `mars-rec`:
 
 | Command | Purpose |
 |---|---|
-| `run supervised [--no-cache] [--config run.toml] [--seeds 1,2,3]` | Full training pipeline (data prep + train + eval). `--no-cache` calls `task.invalidate_cache()` to force re-execution. `--seeds` runs one run per seed (sequential, stops at the first failure; not combinable with `--seed`). `--config` reads the parameters from a run file (`run_config.py`): it is validated against the task (unknown keys and bad values fail with the parameter name), written as the task's section of a temporary Luigi config, and command-line flags override it. Same `task_id` as the equivalent flags. |
+| `run supervised [--no-cache] [--config run.toml] [--seeds 1,2,3]` | Full training pipeline (data prep + train + eval). `--no-cache` calls `task.invalidate_cache()` to force re-execution. `--seeds` runs one run per seed (sequential, stops at the first failure; not combinable with `--seed`). `--config` reads the parameters from a run file (`run_config.py`): it is validated against the task (unknown keys and bad values fail with the parameter name), written as the task's section of a temporary Luigi config, and command-line flags override it. Same `task_id` as the equivalent flags. A `${run:other.toml[?seed=42]}` value in `recommender_extra_params` references another run: `run_config.resolve_run_references` resolves it per seed (this run's seed unless pinned) to the placeholder `run-ref://<key>` plus `run_references` (task family, id, significant params; ID-neutral when empty), the referenced run becomes a Luigi dependency (`TorchModelTraining._requires`, `input()` unchanged; rebuilt with every parameter explicit by `run_config.build_task`, so the dependent's Luigi section never leaks into it) and the model gets its directory under the current `OUTPUT_PATH` (`resolve_run_placeholders`, also in inference/visualization). |
 | `task-id [--config run.toml] [--json] [flags]` | Print the `task_id` `run supervised` would use for the same `--task-class` / `--config` / flags, without running anything (`cli.py::_build_task`, Luigi's own command-line parser, also used by `--no-cache`). `--json` adds `task_dir` and `complete` (`_SUCCESS`). |
 | `run data <module> <Task>` | Run an arbitrary Luigi task (e.g. just the data preparation). |
 | `list [--project] [--limit]` | List executed runs (date, project, model, epochs, task_id). |
