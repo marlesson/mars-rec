@@ -119,7 +119,28 @@ next. The [`RerankContext`][mars_rec.reranking.RerankContext] holds:
   other lists (`"['SciFi', 'Horror']"`) stay Python lists, for example multi-label groups;
 - `rng`: a `numpy.random.Generator` seeded with the run's `seed`, so random rerankers are
   reproducible;
-- `n_items` and `catalog`.
+- `n_items` and `catalog`;
+- `task_dir`: the evaluated run's directory (`None` outside a run), to read its `metadata.json` or
+  `params.json` through `mars_rec.utils.files`.
+
+A reranker gets more only when it asks for it with a class attribute, so the default path costs
+nothing:
+
+| Attribute | Receives |
+|---|---|
+| `needs_model = True` | `context.model`: the trained module in `eval()` mode, on the evaluation device. |
+| `needs_inputs = True` | `query.inputs`: the query's model inputs as the evaluation scored them, one row per tensor, in `forward()` order. |
+| `needs_validation_reference = True` | `context.reference_group_shares`: `{group: share}`, each item group's exposure share (`group_share_<g>@k`, at `context.exposure_k`) in the **plain** ranking of the **validation** split. It needs `ranking_item_group_column`. |
+
+All three are filled by `mars-rec evaluate --reranker`, `--reranker-grid` and `predict --reranker`.
+The validation reference is computed on validation whatever split is re-ranked, so test numbers
+never leak. A grid reuses the identity configuration's validation pass, and the other flows score
+validation once more. A reranker that asks for something the context cannot provide fails before the
+first query.
+
+`"${task_dir}"` in a reranker parameter (`--reranker-params` or a grid value) is replaced by the run's
+directory, so one grid file serves every run. Configuration names keep the placeholder, so they are
+the same across runs.
 
 ## Built-in rerankers
 
@@ -192,6 +213,65 @@ class NoveltyBoost(Reranker):
 ```bash
 mars-rec evaluate --task-id <TASK_ID> --reranker my_project.rerank.NoveltyBoost --reranker-params '{"weight": 0.2}'
 ```
+
+### A model-aware, stateful reranker
+
+A model can learn a state-conditioned correction, for example a head `c(u, x)` that maps the query and
+the exposure served so far to per-group score offsets. Serving it means calling the trained model on
+each query's inputs during the stateful replay:
+
+```python
+import numpy as np
+import torch
+from mars_rec.evaluation import ItemGroups
+from mars_rec.reranking import Reranker
+
+
+class ExposureHeadReranker(Reranker):
+    """score = r + c(u, x_live)[g]: the model's correction head, fed the exposure served so far."""
+
+    stateful = True
+    needs_model = True
+    needs_inputs = True
+    needs_validation_reference = True  # optional: start x_live at the plain ranking's val shares
+
+    def __init__(self, group_column: str = "genre", scale: float = 1.0):
+        self.group_column = group_column
+        self.scale = scale
+
+    def required_item_columns(self):
+        return [self.group_column]
+
+    def reset(self, context):
+        super().reset(context)
+        groups = ItemGroups.from_values(context.attribute(self.group_column))
+        self.member = groups.membership  # [n_items, n_groups]
+        ref = context.reference_group_shares
+        self.exposure = np.array([ref[g] for g in groups.labels]) * context.exposure_k
+
+    def rerank(self, query, n):
+        model = self.context.model
+        x_live = torch.as_tensor(self.exposure / max(self.exposure.sum(), 1e-9), dtype=torch.float32)
+        with torch.no_grad():
+            offsets = model.correction(*query.inputs, x_live[None])[0].cpu().numpy()  # [n_groups]
+        bonus = self.member[query.candidates] @ offsets
+        return np.argsort(-(query.scores + self.scale * bonus), kind="stable")[:n]
+
+    def observe(self, served_items):
+        self.exposure += self.member[served_items[: self.context.exposure_k]].sum(axis=0)
+```
+
+```toml
+# grid.toml: the same file for every run
+[[rerankers]]
+reranker = "my_project.rerank.ExposureHeadReranker"
+name = "head"
+params = { scale = [0.5, 1.0, 2.0] }
+```
+
+`model.correction` is the head of your own model; `query.inputs` are exactly what `encode_query` /
+`forward` received for that query, so `model.score_matrix(model.encode_query(*query.inputs), items)`
+reproduces `query.scores` on a factorised model.
 
 `rerank` returns **positions** into `query.candidates`, without repeats. Constructor arguments are the
 `--reranker-params`, and `describe()` records them in the protocol, so keep them JSON-serialisable.

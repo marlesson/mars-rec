@@ -2593,7 +2593,7 @@ class SupervisedModelTraining(TorchModelTraining):
         if reranker is not None:
             rerank_kwargs = dict(
                 reranker=reranker,
-                rerank_context=self._rerank_context(reranker),
+                rerank_context=self._rerank_context(reranker, query_rows),
                 rerank_depth=getattr(self, "_rerank_depth", 100),
                 rerank_block_size=getattr(self, "_rerank_block_size", 64),
                 timestamps=self._ranking_timestamps(frame, queries),
@@ -2693,21 +2693,95 @@ class SupervisedModelTraining(TorchModelTraining):
                     target[i] = np.asarray(v, dtype=np.float64)
         return values
 
-    def _rerank_context(self, reranker: Any) -> Any:
-        """The :class:`~mars_rec.reranking.RerankContext` of this run (item attributes, seeded generator)."""
+    def _rerank_context(self, reranker: Any, query_rows: Optional[pd.DataFrame] = None) -> Any:
+        """The :class:`~mars_rec.reranking.RerankContext` of this run.
+
+        Item attributes, a seeded generator and the run directory; the trained module,
+        the queries' inputs (rows of ``query_rows``, the evaluated queries in order) and the
+        validation reference only for a reranker that asks for them (``needs_model``,
+        ``needs_inputs``, ``needs_validation_reference``).
+        """
         from mars_rec.reranking import RerankContext
 
         columns = list(reranker.required_item_columns())
         attributes = self._item_attributes(columns) if columns else {}
         n_items = int(max(self.index_mapping[self.project_config.item_column.name].values(), default=2)) + 1
-        return RerankContext(
+        exposure_k = self._rerank_context_exposure_k()
+        context = RerankContext(
             n_items=n_items,
             item_attributes=attributes,
             rng=np.random.default_rng(self.seed),
             catalog=self._full_catalog_idx(),
-            exposure_k=min((k for k in DEFAULT_KS if k >= 10), default=max(DEFAULT_KS)),
+            exposure_k=exposure_k,
             position_weight=self.ranking_group_position_weight,
+            task_dir=self._run_dir(),
         )
+        if getattr(reranker, "needs_model", False):
+            context.model = self._get_cached_trained_module()
+        if getattr(reranker, "needs_inputs", False) and query_rows is not None:
+            from mars_rec.inference import query_input_fn
+
+            dataset = InteractionsDataset(
+                query_rows, self.embeddings_for_metadata, self.project_config, self.index_mapping
+            )
+            context.query_inputs = query_input_fn(dataset, str(self.torch_device))
+        if getattr(reranker, "needs_validation_reference", False):
+            context.reference_group_shares = self._validation_reference_group_shares(exposure_k)
+        return context
+
+    @staticmethod
+    def _rerank_context_exposure_k() -> int:
+        """The exposure cut-off the evaluation reports (``exposure_tv@k``): the smallest ``k`` >= 10."""
+        return min((k for k in DEFAULT_KS if k >= 10), default=max(DEFAULT_KS))
+
+    def _run_dir(self) -> Optional[str]:
+        """The evaluated run's directory (``_source_task_dir`` when re-evaluating, else ``task_dir``)."""
+        return getattr(self, "_source_task_dir", None) or getattr(self, "task_dir", None)
+
+    def _validation_reference_group_shares(
+        self, k: int, metrics: Optional[Dict[str, float]] = None
+    ) -> Dict[str, float]:
+        """``{group: share}`` of the **plain** ranking on the **validation** split at ``k`` (cached).
+
+        The calibration statistic of ``needs_validation_reference`` rerankers: computed on
+        validation whatever split is re-ranked, so test numbers never leak. ``metrics``
+        (the plain validation ranking's metrics, when the caller already has them) avoids
+        a scoring pass.
+
+        :raises ValueError: without ``ranking_item_group_column`` or a validation split.
+        """
+        cache = getattr(self, "_val_reference_cache", {})
+        if k in cache:
+            return cache[k]
+        groups = self._ranking_item_groups()
+        if groups is None:
+            raise ValueError(
+                "a reranker with needs_validation_reference needs item groups: set ranking_item_group_column"
+            )
+        if metrics is None:
+            frame = self.val_data_frame
+            if len(frame) == 0:
+                raise ValueError("a reranker with needs_validation_reference needs a validation split")
+            queries, query_rows, provider, source = self._prepare_ranking_queries(
+                frame, self.sample_size_eval, "val", "sample_size_eval"
+            )
+            scores, candidates = self._score_ranking_queries(query_rows, provider)
+            metrics = evaluate_rankings(
+                queries,
+                scores,
+                candidates,
+                ks=DEFAULT_KS,
+                history=self._ranking_history(include_validation=False),
+                n_catalog_items=len(self._full_catalog_idx()),
+                candidate_source=source,
+                seed=self.seed,
+                groups=groups,
+            ).metrics
+        shares = {label: float(metrics[f"group_share_{label}@{k}"]) for label in groups.labels}
+        cache[k] = shares
+        self._val_reference_cache = cache
+        logger.info("Validation reference group shares @%d: %s", k, shares)
+        return shares
 
     def _validation_ranking_metrics(self, model: nn.Module) -> Dict[str, float]:
         """Ranking metrics of ``model`` on the validation split (per-epoch early stopping / checkpoints).
@@ -3043,7 +3117,7 @@ def run_rerank_grid(
         scores, candidates = task._score_ranking_queries(query_rows, provider)  # once per split
         timestamps = task._ranking_timestamps(frame, queries)
         for config in configs:
-            reranker = config.build()
+            reranker = config.build(task_dir=task_dir)
             result = evaluate_rankings(
                 queries,
                 scores,
@@ -3054,7 +3128,7 @@ def run_rerank_grid(
                 candidate_source=source,
                 seed=task.seed,
                 reranker=reranker,
-                rerank_context=task._rerank_context(reranker),
+                rerank_context=task._rerank_context(reranker, query_rows),
                 rerank_depth=rerank_depth,
                 rerank_block_size=rerank_block_size,
                 timestamps=timestamps,
@@ -3071,6 +3145,9 @@ def run_rerank_grid(
                 }
             )
             task._save_per_query_metrics(result, rev_users, rev_items)
+            if split == "val" and config.reranker.endswith(".IdentityReranker") and groups is not None:
+                # The plain validation ranking: the reference of needs_validation_reference rerankers.
+                task._validation_reference_group_shares(task._rerank_context_exposure_k(), metrics=result.metrics)
             rows.append(
                 {
                     "split": split,
@@ -3170,7 +3247,9 @@ def run_evaluate(
     if reranker is not None:
         from mars_rec.reranking import load_reranker
 
-        reranker_obj = load_reranker(reranker, reranker_params)
+        from mars_rec.reranking import resolve_task_dir
+
+        reranker_obj = load_reranker(reranker, resolve_task_dir(reranker_params, task_dir))
         if ranking_metrics is False:
             raise ValueError("a reranker only changes the ranking evaluation: it needs ranking_metrics")
         ranking_metrics = True
