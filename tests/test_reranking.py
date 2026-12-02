@@ -271,6 +271,31 @@ class TestEvaluateRankings:
         with pytest.raises(ValueError, match="timestamps"):
             evaluate_rankings(queries, scores, candidates, reranker=rr, timestamps=[1.0])
 
+    def test_group_exposure_metrics_measure_the_reranked_lists(self):
+        from mars_rec.evaluation import ItemGroups
+
+        queries, _, candidates = _random_problem()
+        # The model prefers items 0-19 (group a) over 20-39 (group b).
+        scores = [
+            np.concatenate([np.full(20, 1.0), np.zeros(20)]) + 0.01 * np.arange(40)[::-1] for _ in queries.positions
+        ]
+        label = np.array(["a" if i < 20 else "b" for i in range(40)], dtype=object)
+        groups = ItemGroups.from_assignment(group=(np.arange(40) >= 20).astype(int), labels=["a", "b"])
+        ctx = RerankContext(n_items=40, item_attributes={"group": label})
+        plain = evaluate_rankings(queries, scores, candidates, ks=[10], groups=groups)
+        fair = evaluate_rankings(
+            queries,
+            scores,
+            candidates,
+            ks=[10],
+            groups=groups,
+            reranker=ExposureControllerReranker("group", strength=5.0),
+            rerank_context=ctx,
+        )
+        assert plain.metrics["group_share_b@10"] == 0.0
+        assert fair.metrics["group_share_b@10"] > 0.3
+        assert fair.metrics["exposure_tv@10"] < plain.metrics["exposure_tv@10"]
+
 
 # ---------------------------------------------------------------------------
 # Training / CLI integration
