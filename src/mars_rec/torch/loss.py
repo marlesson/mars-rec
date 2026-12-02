@@ -8,7 +8,7 @@ can be selected via the ``loss_function`` Luigi parameter
 ``cosine_similarity``, ``hardneg_infonce``, ``dummy``).
 """
 
-from typing import List
+from typing import List, Optional
 
 import torch
 import torch.nn as nn
@@ -187,6 +187,41 @@ class HardNegInfoNCELoss(nn.Module):
         return F.cross_entropy(logits, labels)
 
 
+def _paired_groups(scores: torch.Tensor, target: torch.Tensor, group_size: Optional[int]):
+    """``(positive [G], negatives [G, k])`` scores of a batch of whole paired groups, else ``None``.
+
+    A paired batch (``negative_pairing="paired"``) is made of consecutive groups of
+    ``group_size`` rows: the positive, then its ``group_size - 1`` negatives built on
+    the same user / context row. Returns ``None`` when ``group_size`` is unset or
+    the batch has a single label (positives-only test batches). Raises when the
+    batch should be paired but its layout is not.
+    """
+    if not group_size or group_size < 2:
+        return None
+    labels = target > 0.5
+    if bool(labels.all()) or not bool(labels.any()):
+        return None
+    if scores.numel() % group_size:
+        raise ValueError(
+            f"paired pairwise loss: batch of {scores.numel()} rows is not made of groups of {group_size} "
+            "(use FasterBatchSampler(group_size=...))"
+        )
+    grid = labels.reshape(-1, group_size)
+    if not bool(grid[:, 0].all()) or bool(grid[:, 1:].any()):
+        raise ValueError("paired pairwise loss: each group of the batch must be one positive followed by its negatives")
+    s = scores.reshape(-1, group_size)
+    return s[:, 0], s[:, 1:]
+
+
+def _reduce_pairs(loss_per_pair: torch.Tensor, reduction: str) -> torch.Tensor:
+    """Reduce ``[G, k]`` pair losses; ``"none"`` gives one value per batch row (positive: mean of its pairs)."""
+    if reduction == "mean":
+        return loss_per_pair.mean()
+    if reduction == "sum":
+        return loss_per_pair.sum()
+    return torch.cat([loss_per_pair.mean(dim=1, keepdim=True), loss_per_pair], dim=1).reshape(-1)
+
+
 class BPRLoss(nn.Module):
     """Pairwise BPR — pointwise-batch adapter.
 
@@ -204,6 +239,15 @@ class BPRLoss(nn.Module):
     Returns ``0`` (preserving the autograd graph) if a batch happens to
     contain no positives or no negatives.
 
+    .. warning:: The random in-batch negative usually belongs to **another
+       user**, so this compares ``s(u, i+)`` with ``s(u', j-)`` rather than
+       ranking each user's items. Train with ``negative_pairing="paired"``:
+       the training sets :attr:`group_size` and every positive is then
+       compared with the negatives built on its own row (true BPR).
+
+    :param group_size: Rows per paired group (``1 + negatives_per_positive``);
+        set by the training for ``negative_pairing="paired"``.
+
     Inputs are interpreted as raw logits (no sigmoid applied) — pair with
     the same models used for ``bce_logits`` / ``bce_logits_smooth``. Add
     ``"bpr"`` to ``_LOGIT_LOSSES`` so metrics that expect probabilities
@@ -213,11 +257,12 @@ class BPRLoss(nn.Module):
     Implicit Feedback* (UAI 2009).
     """
 
-    def __init__(self, reduction: str = "mean") -> None:
+    def __init__(self, reduction: str = "mean", group_size: Optional[int] = None) -> None:
         super().__init__()
         if reduction not in {"mean", "sum", "none"}:
             raise ValueError(f"Unsupported reduction={reduction!r}")
         self.reduction = reduction
+        self.group_size = group_size
         # Fallback for single-label batches (mostly validation: the val
         # DataLoader uses shuffle=False, and DNS-style datasets lay out
         # positives [0, n_pos) then negatives [n_pos, total), so most val
@@ -230,6 +275,10 @@ class BPRLoss(nn.Module):
     def forward(self, scores: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         scores = scores.float()
         target = target.float()
+        paired = _paired_groups(scores, target, self.group_size)
+        if paired is not None:
+            pos, neg = paired
+            return _reduce_pairs(-F.logsigmoid(pos.unsqueeze(1) - neg), self.reduction)
         pos_mask = target > 0.5
         n_pos = int(pos_mask.sum().item())
         n_neg = int((~pos_mask).sum().item())
@@ -273,11 +322,15 @@ class RankNetLoss(nn.Module):
     ``BCEWithLogitsLoss`` so ``val_loss`` stays a meaningful early-stopping
     signal — same rationale as ``BPRLoss``.
 
+    With :attr:`group_size` set (``negative_pairing="paired"``), the pairs are
+    each positive with the negatives of its own group (same user / context)
+    instead of every in-batch negative.
+
     Reference: Burges et al., *Learning to Rank using Gradient Descent*
     (ICML 2005).
     """
 
-    def __init__(self, sigma: float = 1.0, reduction: str = "mean") -> None:
+    def __init__(self, sigma: float = 1.0, reduction: str = "mean", group_size: Optional[int] = None) -> None:
         super().__init__()
         if reduction not in {"mean", "sum"}:
             raise ValueError(f"Unsupported reduction={reduction!r}")
@@ -285,11 +338,16 @@ class RankNetLoss(nn.Module):
             raise ValueError(f"sigma must be positive, got {sigma}")
         self.sigma = float(sigma)
         self.reduction = reduction
+        self.group_size = group_size
         self._bce_fallback = nn.BCEWithLogitsLoss(reduction=reduction)
 
     def forward(self, scores: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         scores = scores.float()
         target = target.float()
+        paired = _paired_groups(scores, target, self.group_size)
+        if paired is not None:  # each positive against its own negatives
+            pos, neg = paired
+            return _reduce_pairs(-F.logsigmoid(self.sigma * (pos.unsqueeze(1) - neg)), self.reduction)
         pos_mask = target > 0.5
         n_pos = int(pos_mask.sum().item())
         n_neg = int((~pos_mask).sum().item())
@@ -328,11 +386,15 @@ class LambdaRankLoss(nn.Module):
     Single-label batches (no positives or no negatives) fall back to
     ``BCEWithLogitsLoss``.
 
+    With :attr:`group_size` set (``negative_pairing="paired"``), each group (a
+    positive and its own negatives) is one list: ranks and ΔNDCG are computed
+    within the group.
+
     Reference: Burges, *From RankNet to LambdaRank to LambdaMART: An Overview*
     (MSR-TR-2010-82).
     """
 
-    def __init__(self, sigma: float = 1.0, reduction: str = "mean") -> None:
+    def __init__(self, sigma: float = 1.0, reduction: str = "mean", group_size: Optional[int] = None) -> None:
         super().__init__()
         if reduction not in {"mean", "sum"}:
             raise ValueError(f"Unsupported reduction={reduction!r}")
@@ -340,11 +402,21 @@ class LambdaRankLoss(nn.Module):
             raise ValueError(f"sigma must be positive, got {sigma}")
         self.sigma = float(sigma)
         self.reduction = reduction
+        self.group_size = group_size
         self._bce_fallback = nn.BCEWithLogitsLoss(reduction=reduction)
 
     def forward(self, scores: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         scores = scores.float()
         target = target.float()
+        paired = _paired_groups(scores, target, self.group_size)
+        if paired is not None:  # one list per group: the positive and its own negatives
+            pos, neg = paired
+            with torch.no_grad():
+                grid = torch.cat([pos.unsqueeze(1), neg], dim=1)  # [G, 1 + k]
+                ranks = grid.argsort(dim=1, descending=True).argsort(dim=1).float() + 1.0
+                dcg = 1.0 / torch.log2(ranks + 1.0)  # IDCG = 1 (one relevant item per list)
+                delta_ndcg = (dcg[:, :1] - dcg[:, 1:]).abs()
+            return _reduce_pairs(-delta_ndcg * F.logsigmoid(self.sigma * (pos.unsqueeze(1) - neg)), self.reduction)
         pos_mask = target > 0.5
         n_pos = int(pos_mask.sum().item())
         n_neg = int((~pos_mask).sum().item())

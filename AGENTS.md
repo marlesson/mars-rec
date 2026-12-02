@@ -47,6 +47,7 @@ src/mars_rec/          # Framework source code (the only installable package)
   export.py                 # export_model — torch.export / TorchScript / ONNX + export.json manifest (`mars-rec export`)
   selection.py              # Constrained epoch selection: monitor_constraint parsing, constrained score, select_epoch
   sweep.py                  # `mars-rec sweep`: grid / one-at-a-time expansion, sequential runner, ranking on validation
+  tradeoff.py               # Trade-off reporting across runs (`results --pareto/--budget`): Pareto front, budget selection on val
   evaluation.py             # Offline ranking evaluation: queries, full-catalog ranking, metrics, popularity baseline, paired bootstrap CIs
   reranking.py              # Reranker interface (stateless / stateful stream replay / batch), MMR, exposure controller
   visualization.py          # Architecture visualization — single module, SVG-only.
@@ -58,7 +59,7 @@ src/mars_rec/          # Framework source code (the only installable package)
     dataset.py              # PyTorch Datasets: InteractionsDataset, InteractionsWithNegativeSamplingDataset (the shared negative loop) + one shortcut class per sampler
     negative_sampling.py    # NegativeSampler strategies (uniform, popularity, DNS, FairNeg, ..., MixtureNegativeSampler): only *which item* fills a negative slot. Hooks: set_model (DNS), set_epoch, observe (training feedback, `wants_feedback`), required_columns
     candidate_features.py   # Per-candidate feature rewrite (lookup + hook), shared by samplers/eval/inference
-    task.py                 # BasePrepareDataFrames — Luigi task for train/val/test split
+    task.py                 # BasePrepareDataFrames — Luigi task for train/val/test split (split_strategy: global / column / per_user_ratio / per_user_time / date)
     utils.py                # DownloadDataset helper
   model/
     abstract.py             # RecommenderModule — base class for ALL models
@@ -189,7 +190,7 @@ The expected `forward()` output depends on the loss function:
 |---|---|---|
 | `bce`, `implicit_feedback_bce` | `[batch_size]` | Probabilities (apply `sigmoid` in the model) |
 | `bce_logits`, `bce_logits_smooth`, `focal_loss` | `[batch_size]` | Raw logits (in `_LOGIT_LOSSES`; metrics get `sigmoid(score)`) |
-| `bpr`, `ranknet`, `lambdarank` | `[batch_size]` | Raw logits; pairwise/listwise over the batch |
+| `bpr`, `ranknet`, `lambdarank` | `[batch_size]` | Raw logits; pairwise/listwise. Per-user only with `negative_pairing="paired"` (each positive followed by its own negatives, whole-group batches via `FasterBatchSampler(group_size=)`, the loss's `group_size` set by training); the default `random` layout pairs across users |
 | `mse` | `[batch_size]` | One score per row |
 | `dummy` | scores `[batch_size]` in `eval()` | Self-loss model: `compute_loss(inputs, targets)` is the train **and** val loss (val seeded per batch from `seed`, RNG-restored). Without the hook `val_loss` is not logged and `monitor_metric=val_loss` raises `ModelContractError` |
 | `ce`, `nll` | `[batch_size, n_items]` | Scores over the item vocabulary (next-item / sequence models) |
@@ -251,7 +252,7 @@ The CLI exposes eleven commands rooted at `mars-rec`:
 | `run data <module> <Task>` | Run an arbitrary Luigi task (e.g. just the data preparation). |
 | `list [--project] [--limit]` | List executed runs (date, project, model, epochs, task_id). |
 | `sweep --config base.toml --grid sweep.toml [--mode grid\|one-at-a-time] [--seeds] [--select val_m:max] [--constraint …] [--keep-going] [--dry-run] [--name]` | Sequential tuning (`sweep.py`): grid / one-at-a-time expansion of a base run file (dotted `recommender_extra_params.<k>` keys), each run trained like `run supervised --config` (`cli._train_sweep_run`, same task ids; `_SUCCESS` runs reused), stops at the first failure unless `--keep-going`. Ranks configurations by the kept epoch's validation metric (seed means, `selection.constrained_score` with `--constraint`) and writes `OUTPUT_PATH/sweeps/<sweep_id>/{sweep.json,sweep.csv}`. |
-| `results [--project] [--metric] [--sort-by] [--params] [--limit] [--group-seeds] [--sweep ID]` | Compare metrics across runs; reads `params.json` + `history.csv` + `metadata.json`. Epoch metrics (including `val_<ranking metric>` columns when training monitored one) are those of the best epoch (`metadata.json` `history.best_metrics`, else `monitor_metric`/`monitor_mode` over `history.csv`), not the last. `--group-seeds` merges runs whose params differ only in `seed` into `mean ± std` rows with `n_seeds`. |
+| `results [--project] [--metric] [--sort-by] [--params] [--limit] [--group-seeds] [--sweep ID] [--pareto …\|--budget …]` | Compare metrics across runs; reads `params.json` + `history.csv` + `metadata.json`. Epoch metrics (including `val_<ranking metric>` columns when training monitored one) are those of the best epoch (`metadata.json` `history.best_metrics`, else `monitor_metric`/`monitor_mode` over `history.csv`), not the last. `--group-seeds` merges runs whose params differ only in `seed` into `mean ± std` rows with `n_seeds`. Trade-off mode (`tradeoff.py`): `--budget 'm<=a,b' --objective m:max` / `--pareto m1:max,m2:min [--plot]`, chosen on `--select-on val` (kept epoch's `val_<m>`, else `eval/val`), reported on test, one selection per `--group-by` (params key or `re:<pattern>`); infeasible budgets print `—`. `--sweep ID` keeps only the runs of a sweep (`sweep.json`), before any trade-off report. |
 | `compare --task-ids A,B[,C] [--metric ndcg@10 ...] [--test bootstrap\|permutation] [--by user\|query] [--holm] [--intersect]` | Paired significance tests between runs on the same test queries: reads `eval/<eval>/per_query.parquet` (written by the test evaluation), refuses runs with different query sets / ground truth unless `--intersect`, averages per user, prints mean difference (B − A), paired bootstrap CI and p-value per pair; `--holm` adjusts. Implemented in `stats.py` (numpy only, seeded). `--task-ids <one run> --grid <name> --configs a,b [--grid-split test]` compares configurations of a reranker grid. |
 | `predict --task-id … --data … [--top-k] [--device] [--reranker …]` | Standalone batch inference → `result.json` with top-k items per user. Implemented in `inference.run_inference`. `--reranker` re-ranks the top `--rerank-depth` items per row. |
 | `evaluate --task-id … [--data] [--name] [--metric] [--ranking-metrics] [--split]` | Re-run evaluation on original splits (Flow 1) or on an external CSV/parquet (Flow 2). Implemented in `simulation.training.run_evaluate`. Each evaluation writes to `eval/<name>/` (`test` for Flow 1, the `--data` file stem for Flow 2); only `eval/test` refreshes `metadata.json`, which is what `list/results` read. `--reranker module.Class [--reranker-params JSON] [--rerank-depth] [--rerank-block-size]` evaluates a `reranking.Reranker` applied to the model's top candidates (default name `rerank-<Class>`, `test` refused). `--reranker-grid grid.toml [--select 'metric:max'] [--constraint …]` runs `simulation.training.run_rerank_grid`: one scoring pass per split, a fresh reranker per configuration (`reranking.expand_reranker_grid`, identity first), `eval/<name or rerank-grid>/rerank/{summary.csv,selection.csv,<split>/<config>/}`; selection per family on val (`reranking.select_configurations`, `selection.constrained_score`). |
@@ -299,7 +300,10 @@ Luigi hashes all significant parameters, defaults included. To avoid that, add i
 `TorchModelTraining._ID_NEUTRAL_AT_DEFAULT` (a class attribute: project subclasses that add parameters extend it the same way). `TorchModelTraining.to_str_params` then leaves it out
 of the task id while it is at its default, so old runs keep their id and only non-default values create
 new runs. `tests/test_training_flags.py` pins task ids from 0.2.0. A parameter that does not change the
-trained model (like `resume`) uses `significant=False` instead.
+trained model (like `resume`) uses `significant=False` instead. `BasePrepareDataFrames` has its own `_ID_NEUTRAL_AT_DEFAULT` (the split-strategy
+parameters); both use `utils/task_params.py::drop_id_neutral_defaults`. The training task forwards a
+split parameter to the data task only when it differs from its default, so the data task id (and the
+split CSV names) of existing configurations do not change either.
 
 ### Adding a new optimizer
 

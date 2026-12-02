@@ -26,6 +26,7 @@ contract.
 
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime
@@ -232,12 +233,22 @@ def _load_run(run_dir):
         for k, v in roc_auc.items():
             best_metrics[k] = v
 
+    # Validation ranking metrics of an `eval/val` evaluation, when one was written.
+    from mars_rec.utils.files import get_eval_dir, get_eval_results_path
+
+    val_eval = {}
+    val_eval_path = get_eval_results_path(get_eval_dir(run_dir, "val"))
+    if os.path.exists(val_eval_path):
+        with open(val_eval_path) as f:
+            val_eval = json.load(f).get("ranking_metrics", {}) or {}
+
     return {
         "task_id": os.path.basename(run_dir),
         "path": run_dir,
         "timestamp": timestamp,
         "params": params,
         "best_metrics": best_metrics,
+        "val_eval": val_eval,
     }
 
 
@@ -672,14 +683,60 @@ def list_runs(project, limit):
     default=False,
     help="Aggregate runs whose parameters differ only in `seed`: mean ± std per metric and the number of seeds.",
 )
+@click.option(
+    "--pareto",
+    default=None,
+    help="Trade-off mode: the runs on the Pareto front of '<metric>:<max|min>,...' "
+    "(e.g. 'ndcg@10:max,exposure_tv@10:min') on the --select-on split, reported on test.",
+)
+@click.option(
+    "--budget",
+    default=None,
+    help="Trade-off mode: per group, the best --objective among the runs meeting each bound of "
+    "'<metric><op><v1>,<v2>,...' (e.g. 'exposure_tv@10<=0.2,0.1,0.05') on the --select-on split, reported on test.",
+)
+@click.option("--objective", default="ndcg@10:max", show_default=True, help="With --budget: '<metric>[:max|min]'.")
+@click.option(
+    "--select-on",
+    type=click.Choice(["val", "test"]),
+    default="val",
+    show_default=True,
+    help="Split the trade-off choice is made on. 'test' is optimistic (selection on the reported split).",
+)
+@click.option(
+    "--group-by",
+    default=None,
+    help="With --budget / --pareto: a params key (also inside recommender_extra_params), or 're:<pattern>' "
+    "matched on the run label '<model> <extra params>' (first group, else the match). One selection per group.",
+)
+@click.option("--plot", "plot_path", default=None, help="With --pareto: write the front (first two objectives) here.")
 @click.option("--sweep", "sweep_name", default=None, help="Only the runs of this sweep (id or directory, see `sweep`).")
-def results(project, metric, sort_by, limit, params, group_seeds, sweep_name):
+def results(
+    project,
+    metric,
+    sort_by,
+    limit,
+    params,
+    group_seeds,
+    pareto,
+    budget,
+    objective,
+    select_on,
+    group_by,
+    plot_path,
+    sweep_name,
+):
     """Compare results across training runs.
 
     Epoch metrics (``loss``, ``val_loss``, …) are those of the best epoch, the
     checkpoint that was kept. With ``--group-seeds`` runs that differ only in
     ``seed`` are averaged into one row (``mean ± std``, ``n_seeds``); sorting
     uses the mean.
+
+    \b
+    Trade-off mode (see docs/concepts/evaluation.md):
+      mars-rec results --pareto ndcg@10:max,exposure_tv@10:min --plot pareto.svg
+      mars-rec results --budget 'exposure_tv@10<=0.2,0.1,0.05' --objective ndcg@10:max --group-by method
     """
     import pandas as pd
 
@@ -692,6 +749,25 @@ def results(project, metric, sort_by, limit, params, group_seeds, sweep_name):
         except FileNotFoundError as exc:
             raise click.UsageError(str(exc)) from exc
         runs = [r for r in runs if r["task_id"] in task_ids]
+
+    if pareto or budget:
+        try:
+            _tradeoff_report(
+                runs,
+                pareto=pareto,
+                budget=budget,
+                objective=objective,
+                select_on=select_on,
+                group_by=group_by,
+                group_seeds=group_seeds,
+                plot_path=plot_path,
+                limit=limit,
+            )
+        except ValueError as exc:
+            raise click.UsageError(str(exc)) from exc
+        return
+    if plot_path or group_by:
+        raise click.UsageError("--plot / --group-by need --pareto or --budget.")
 
     if not runs:
         click.echo("No training runs found.")
@@ -770,6 +846,154 @@ def results(project, metric, sort_by, limit, params, group_seeds, sweep_name):
         click.echo(f"\nTotal: {len(df)} configuration(s), {int(df['n_seeds'].sum())} run(s)")
     else:
         click.echo(f"\nTotal: {len(df)} run(s)")
+
+
+def _run_label(params: dict) -> str:
+    """``<model class> <recommender_extra_params as JSON>``: what ``--group-by re:...`` matches."""
+    model = params.get("recommender_module_class", "?").split(".")[-1]
+    return f"{model} {json.dumps(params.get('recommender_extra_params', {}) or {}, sort_keys=True, default=str)}"
+
+
+def _run_group(params: dict, group_by) -> str:
+    if not group_by:
+        return params.get("recommender_module_class", "?").split(".")[-1]
+    if group_by.startswith("re:"):
+        match = re.search(group_by[3:], _run_label(params))
+        if not match:
+            return "(no match)"
+        return match.group(1) if match.groups() and match.group(1) is not None else match.group(0)
+    extra = params.get("recommender_extra_params", {}) or {}
+    value = params.get(group_by, extra.get(group_by, "?"))
+    return value if isinstance(value, str) else json.dumps(value, sort_keys=True, default=str)
+
+
+def _tradeoff_frame(runs, metrics, group_by, group_seeds):
+    """One row per run (or per configuration with ``group_seeds``): ``val:<m>`` / ``test:<m>`` columns."""
+    import pandas as pd
+
+    from mars_rec.tradeoff import aggregate_seeds, split_metrics
+
+    if group_by and group_by.startswith("re:"):
+        try:
+            re.compile(group_by[3:])
+        except re.error as exc:
+            raise ValueError(f"--group-by {group_by!r}: {exc}") from exc
+    rows = []
+    for run in runs:
+        p = run["params"]
+        rows.append(
+            {
+                "task_id": run["task_id"],
+                "group": _run_group(p, group_by),
+                "_config": json.dumps({k: v for k, v in p.items() if k != "seed"}, sort_keys=True, default=str),
+                **split_metrics(run["best_metrics"], run.get("val_eval"), metrics),
+            }
+        )
+    frame = pd.DataFrame(rows)
+    if group_seeds and len(frame):
+        frame = aggregate_seeds(frame, "_config")
+    return frame
+
+
+def _fmt(value, std=None) -> str:
+    if value is None or value != value:
+        return "—"
+    if std is not None and std == std:
+        return f"{value:.4f} ± {std:.4f}"
+    return f"{value:.4f}"
+
+
+def _cell(row, col):
+    return _fmt(row.get(col), row.get(f"{col}_std"))
+
+
+def _tradeoff_report(runs, pareto, budget, objective, select_on, group_by, group_seeds, plot_path, limit):
+    """``mars-rec results --pareto / --budget``."""
+    import pandas as pd
+
+    with pd.option_context("display.max_colwidth", None, "display.width", None, "display.max_columns", None):
+        _tradeoff_report_body(runs, pareto, budget, objective, select_on, group_by, group_seeds, plot_path, limit)
+
+
+def _tradeoff_report_body(runs, pareto, budget, objective, select_on, group_by, group_seeds, plot_path, limit):
+    import pandas as pd
+
+    from mars_rec.tradeoff import (
+        budget_selection,
+        column,
+        pareto_front,
+        parse_budget,
+        parse_objective,
+        parse_objectives,
+    )
+
+    if pareto and budget:
+        raise ValueError("--pareto and --budget are separate reports: pass one of them.")
+    if plot_path and not pareto:
+        raise ValueError("--plot draws the Pareto front: it needs --pareto.")
+    objectives = parse_objectives(pareto) if pareto else [parse_objective(objective)]
+    budget_spec = parse_budget(budget) if budget else None
+    metrics = [m for m, _ in objectives] + ([budget_spec.metric] if budget_spec else [])
+    if not runs:
+        click.echo("No training runs found.")
+        return
+    frame = _tradeoff_frame(runs, list(dict.fromkeys(metrics)), group_by, group_seeds)
+    other = "test"  # the chosen runs are always reported on test
+    if select_on == "test":
+        click.echo("WARNING: selecting on the test split; the reported test numbers are optimistic.\n")
+    else:
+        dropped = int(frame[[column("val", m) for m in metrics]].isna().any(axis=1).sum())
+        if dropped:
+            click.echo(
+                f"{dropped} run(s) without validation ranking metrics left out (train with a val_<metric> "
+                "monitor or monitor_constraint so the kept epoch has them).\n"
+            )
+
+    if pareto:
+        front = pareto_front(frame, objectives, select_on)
+        shown = pd.DataFrame(
+            {
+                "group": front["group"],
+                **{
+                    f"{m} ({split})": [_cell(r, column(split, m)) for _, r in front.iterrows()]
+                    for m, _ in objectives
+                    for split in dict.fromkeys((select_on, other))
+                },
+                "task_id": front["task_id"],
+            }
+        ).head(limit)
+        shown.index = range(1, len(shown) + 1)
+        goals = ", ".join(f"{m} {mode}" for m, mode in objectives)
+        n_complete = int(frame[[column(select_on, m) for m, _ in objectives]].notna().all(axis=1).sum())
+        click.echo(f"Pareto front ({goals}) selected on {select_on}: {len(front)} of {n_complete} run(s)")
+        click.echo(shown.to_string())
+        if plot_path:
+            from mars_rec.utils.plot import plot_pareto_front
+
+            fig = plot_pareto_front(frame, front, objectives, select_on)
+            fig.savefig(plot_path)
+            click.echo(f"\nPlot → {plot_path}")
+        return
+
+    (metric, mode), con = objectives[0], budget_spec.metric
+    table = budget_selection(frame, (metric, mode), budget_spec, select_on)
+    cells = {}
+    for _, row in table.iterrows():
+        text = "—"
+        if row["feasible"]:
+            text = f"{_cell(row, column(other, metric))} ({con} {_cell(row, column(other, con))})"
+        cells.setdefault(row["group"], {})[row["budget"]] = text
+    wide = pd.DataFrame.from_dict(cells, orient="index")[[budget_spec.label(b) for b in budget_spec.bounds]]
+    wide.index.name = "group"
+    click.echo(
+        f"Best {metric} ({mode}) per group under {con} budgets, chosen on {select_on}; "
+        f"cells: {other} {metric} ({other} {con}). — = no run meets the budget on {select_on}."
+    )
+    click.echo(wide.to_string())
+    chosen = table[table["feasible"]][["group", "budget", "task_id"]]
+    if len(chosen):
+        click.echo("\nChosen runs:")
+        click.echo(chosen.to_string(index=False))
 
 
 class _MeanStd(float):

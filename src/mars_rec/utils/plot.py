@@ -88,7 +88,16 @@ _STYLE = {
 _HEADER_TITLE_IN = 0.34
 _HEADER_LINE_IN = 0.2
 _BOX = dict(boxstyle="round,pad=0.4", facecolor=SURFACE, edgecolor=SPINE_COLOR)
-_ACRONYMS = {"ndcg": "NDCG", "mrr": "MRR", "map": "MAP", "auc": "AUC", "roc": "ROC", "mse": "MSE", "f1": "F1"}
+_ACRONYMS = {
+    "ndcg": "NDCG",
+    "mrr": "MRR",
+    "map": "MAP",
+    "auc": "AUC",
+    "roc": "ROC",
+    "mse": "MSE",
+    "f1": "F1",
+    "tv": "TV",
+}
 
 
 def _styled(fn):
@@ -891,5 +900,61 @@ def plot_precision_recall_curve(
     ax.set_xlim([-0.02, 1.02])
     ax.set_ylim([0, 1.05])
     ax.legend(loc="lower left")
+    _despine(ax)
+    return fig
+
+
+@_styled
+def plot_pareto_front(
+    runs: pd.DataFrame,
+    front: pd.DataFrame,
+    objectives: Sequence[Tuple[str, str]],
+    select_on: str = "val",
+    group_column: str = "group",
+) -> Figure:
+    """Runs on the first two objectives of the selection split, the Pareto front highlighted.
+
+    ``runs`` and ``front`` have ``"<split>:<metric>"`` columns
+    (:mod:`mars_rec.tradeoff`). Every run is a dot coloured by its group; the
+    front's runs are ringed and joined in order of the first objective. The
+    axes say whether higher or lower is better.
+
+    Args:
+        runs: All runs with both objectives on ``select_on``.
+        front: The non-dominated runs (:func:`mars_rec.tradeoff.pareto_front`).
+        objectives: ``[(metric, "min" | "max"), ...]``; the first two are drawn.
+        select_on: The split the front was computed on.
+        group_column: Column that colours the runs.
+    """
+    (x_metric, x_mode), (y_metric, y_mode) = objectives[:2]
+    x_col, y_col = f"{select_on}:{x_metric}", f"{select_on}:{y_metric}"
+    runs = runs.dropna(subset=[x_col, y_col])
+    lines = [
+        f"{len(front)} of {len(runs)} runs non-dominated on the {select_on} split"
+        + (f"  ·  {len(objectives) - 2} more objective(s) not drawn" if len(objectives) > 2 else "")
+    ]
+    fig, header, axes = _figure(1, panel_size=(6.4, 4.4), header_lines=len(lines))
+    _draw_header(header, "Pareto front", None, lines)
+    ax = axes[0]
+    groups = list(dict.fromkeys(runs[group_column].astype(str))) if group_column in runs else ["runs"]
+    for i, group in enumerate(groups):
+        part = runs[runs[group_column].astype(str) == group] if group_column in runs else runs
+        ax.scatter(part[x_col], part[y_col], s=28, color=PALETTE[i % len(PALETTE)], alpha=0.75, label=group, zorder=3)
+    ordered = front.dropna(subset=[x_col, y_col]).sort_values(x_col)
+    ax.plot(ordered[x_col], ordered[y_col], color=INK, linewidth=1.2, drawstyle="steps-post", zorder=2)
+    ax.scatter(
+        ordered[x_col],
+        ordered[y_col],
+        s=90,
+        facecolors="none",
+        edgecolors=INK,
+        linewidths=1.4,
+        zorder=4,
+        label="Pareto front",
+    )
+    arrow = {"max": "↑ better", "min": "↓ better"}
+    ax.set_xlabel(f"{_display_name(x_metric)} ({select_on}, {'→' if x_mode == 'max' else '←'} better)")
+    ax.set_ylabel(f"{_display_name(y_metric)} ({select_on}, {arrow[y_mode]})")
+    ax.legend(loc="best", fontsize=8)
     _despine(ax)
     return fig

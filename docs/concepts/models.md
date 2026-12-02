@@ -65,7 +65,7 @@ The expected output depends on the loss function:
 | `bce_logits`, `bce_logits_smooth`, `focal_loss` | `[batch_size]` | Raw logits (metrics receive `sigmoid(score)`) |
 | `mse` | `[batch_size]` | One score per row |
 | `dummy` | `[batch_size]` scores in `eval()` mode | The model computes its own loss: see [Self-loss models](#self-loss-models) |
-| `bpr`, `ranknet`, `lambdarank` | `[batch_size]` | Raw logits. Pairwise / listwise ranking on per-row scores |
+| `bpr`, `ranknet`, `lambdarank` | `[batch_size]` | Raw logits. Pairwise / listwise ranking on per-row scores. Per-user only with `negative_pairing="paired"`: see [Pairwise losses](#pairwise-losses-and-paired-negatives) |
 | `ce`, `nll` | `[batch_size, n_items]` | Scores over the item vocabulary (next-item models) |
 | `infonce`, `cosine_similarity`, `hardneg_infonce` | embeddings | Use with `EmbeddingRecommenderLightningModule` |
 
@@ -74,6 +74,33 @@ The expected output depends on the loss function:
     `[batch_size, n_items]` logits **without** squeezing. A `[batch_size, 1]` output is not always an
     error: with `mse` it broadcasts against the `[batch_size]` target into a `[batch_size, batch_size]`
     loss and trains on the wrong objective.
+
+## Pairwise losses and paired negatives
+
+`bpr`, `ranknet` and `lambdarank` compare the score of a positive with the scores of negatives. With
+the default negative layout (`negative_pairing="random"`), a negative-sampling dataset builds each
+negative on a **random interaction row**, and the losses pair a positive with negatives drawn from the
+whole batch. A pair therefore compares `s(u, i+)` with `s(u', j-)` for another user `u'`, which is not
+BPR (Rendle et al., 2009) and does not optimise each user's ranking. Training logs a warning when that
+happens.
+
+Set `negative_pairing="paired"` to get per-user pairs:
+
+```bash
+mars-rec run supervised ... --loss-function bpr --negative-pairing paired --negatives-per-positive 4
+```
+
+- Each interaction becomes a group of `1 + negatives_per_positive` rows: the positive, then negatives
+  built on **the same row** (same user and context features, item chosen by the sampler). Every sampler
+  works this way, including DNS, popularity and `GroupFairNegativeSampler`.
+- Batches hold whole groups: shuffling permutes groups, and `batch_size` is rounded down to a
+  multiple of the group size.
+- `bpr` and `ranknet` average `−log σ(s+ − s−)` over each positive's own negatives. `lambdarank`
+  treats each group as one list (ranks and ΔNDCG within the group).
+- `negative_proportion` is not used by the paired layout. Validation batches are paired too, so
+  `val_loss` is the same per-user objective.
+
+Both parameters are left out of the `task_id` at their defaults.
 
 ## Factorised scoring
 

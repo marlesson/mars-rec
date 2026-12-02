@@ -89,6 +89,7 @@ from mars_rec.data.candidate_features import (
     resolve_candidate_lookup,
     validate_candidate_feature_fn,
 )
+from mars_rec.data.task import DEFAULT_SPLIT_VALUES, SPLIT_STRATEGIES, SPLIT_STRATEGY_PARAMS
 from mars_rec.data.dataset import (
     preprocess_interactions_data_frame,
     preprocess_metadata_data_frame,
@@ -190,6 +191,7 @@ from mars_rec.utils.logging import banner, setup_logging
 from mars_rec.utils import checkpoint_sync
 from mars_rec.utils.reflection import load_attr
 from mars_rec.utils.serialization import load_checkpoint_state_dict, load_index_mapping
+from mars_rec.utils.task_params import drop_id_neutral_defaults
 
 setup_logging()
 logger = logging.getLogger(__name__)
@@ -303,6 +305,18 @@ class _BaseModelTraining(luigi.Task, metaclass=abc.ABCMeta):
     observation: str = luigi.Parameter(default="")
     load_index_mapping_path: str = luigi.OptionalParameter(default=None)
     negative_proportion: float = luigi.FloatParameter(0.0)
+    # Split strategy of the data preparation (see BasePrepareDataFrames). ``global`` is the
+    # test_size / test_split_type / val_size / dataset_split_method split; the others are
+    # forwarded to the data task only when set, and are ID-neutral at their defaults.
+    split_strategy: str = luigi.ChoiceParameter(choices=list(SPLIT_STRATEGIES), default="global")
+    split_column: str = luigi.Parameter(default="split")
+    split_values: dict = luigi.DictParameter(default=DEFAULT_SPLIT_VALUES)
+    split_seed: int = luigi.IntParameter(default=-1)
+    min_user_interactions: int = luigi.IntParameter(default=3)
+    n_test_per_user: int = luigi.IntParameter(default=1)
+    n_val_per_user: int = luigi.IntParameter(default=1)
+    val_start: str = luigi.Parameter(default="")
+    test_start: str = luigi.Parameter(default="")
 
     def invalidate_cache(self):
         """Delete all cached outputs for this task (the whole :attr:`task_dir`) and its data preparation dependency."""
@@ -354,8 +368,46 @@ class _BaseModelTraining(luigi.Task, metaclass=abc.ABCMeta):
             neq_filters=self.neq_filters,
             isin_filters=self.isin_filters,
             seed=self.seed,
+            **self._split_strategy_params(),
             **self.data_frames_preparation_extra_params,
         )
+
+    def _split_description(self) -> Dict[str, Any]:
+        """The split this run was evaluated on, for ``ranking_protocol`` in ``metadata.json``."""
+        strategy = self.split_strategy
+        if strategy == "global":
+            keys = ["test_size", "test_split_type", "val_size", "dataset_split_method"]
+        elif strategy == "column":
+            keys = ["split_column", "split_values"]
+        elif strategy == "per_user_ratio":
+            keys = ["test_size", "val_size", "split_seed", "min_user_interactions"]
+        elif strategy == "per_user_time":
+            keys = ["n_test_per_user", "n_val_per_user", "min_user_interactions"]
+        else:
+            keys = ["val_start", "test_start"]
+        description: Dict[str, Any] = {"strategy": strategy}
+        for key in keys:
+            value = getattr(self, key)
+            description[key] = dict(value) if key == "split_values" else value
+        if strategy == "per_user_ratio" and self.split_seed < 0:
+            description["split_seed"] = self.seed
+        return description
+
+    def _split_strategy_params(self) -> Dict[str, Any]:
+        """The split-strategy parameters for the data task: only the non-default ones (and the user column).
+
+        Forwarding only what is set keeps the data task id (and its CSV names) of
+        existing runs, and keeps project data tasks that predate the strategies working.
+        """
+        params: Dict[str, Any] = {}
+        for name in SPLIT_STRATEGY_PARAMS:
+            value = getattr(self, name)
+            declared = dict(self.get_params())[name]
+            if declared.serialize(value) != declared.serialize(declared._default):
+                params[name] = value
+        if self.split_strategy in ("per_user_ratio", "per_user_time"):
+            params["user_column"] = self.project_config.user_column.name
+        return params
 
     @property
     def task_dir(self) -> str:
@@ -646,6 +698,7 @@ class _BaseModelTraining(luigi.Task, metaclass=abc.ABCMeta):
                 index_mapping=self.index_mapping,
                 negative_proportion=self.negative_proportion,
                 data_key=TRAIN_DATA,
+                **self._pairing_kwargs(),
                 **self.project_config.dataset_extra_params,
             )
         return self._train_dataset
@@ -660,6 +713,7 @@ class _BaseModelTraining(luigi.Task, metaclass=abc.ABCMeta):
                 index_mapping=self.index_mapping,
                 negative_proportion=self.negative_proportion,
                 data_key=VAL_DATA,
+                **self._pairing_kwargs(),
                 **self.project_config.dataset_extra_params,
             )
         return self._val_dataset
@@ -872,7 +926,16 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         "ranking_group_target",
         "ranking_group_position_weight",
         "monitor_constraint",
-    )
+        "negative_pairing",
+        "negatives_per_positive",
+    ) + SPLIT_STRATEGY_PARAMS
+
+    # Negative layout of negative-sampling datasets. ``random``: negatives take random context
+    # rows (usually another user). ``paired``: each positive is followed by
+    # ``negatives_per_positive`` negatives built on its own row, batches hold whole groups and the
+    # pairwise losses (bpr / ranknet / lambdarank) compare each positive with its own negatives.
+    negative_pairing: str = luigi.ChoiceParameter(choices=["random", "paired"], default="random")
+    negatives_per_positive: int = luigi.IntParameter(default=1)
 
     # Ranking validation (``monitor_metric="val_ndcg@10"`` etc.): queries ranked per epoch.
     val_ranking_sample_size: int = luigi.IntParameter(default=2000)
@@ -1125,7 +1188,8 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
             monitors["lr_scheduler_params.monitor"] = dict(self.lr_scheduler_params or {}).get("monitor", "val_loss")
         check_validation_loss(module, self.loss_function, monitors)
         with preserved_random_state():
-            n = max(1, min(n_rows, len(self.train_dataset)))
+            group = int(getattr(self.train_dataset, "group_size", 1))  # paired negatives: whole groups
+            n = max(group, min(n_rows, len(self.train_dataset)) // group * group)
             batch = default_convert(self.train_dataset[list(range(n))])
         input_names = [c.name for c in self.project_config.input_columns]
         item_name = self.project_config.item_column.name
@@ -1425,6 +1489,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         every other loss uses :class:`mars_rec.torch.lightning_module.RecommenderLightningModule`.
         """
         loss_fn = self._get_loss_function()
+        self._configure_pairing(loss_fn)
         optimizer = self._get_optimizer(module)
         lr_scheduler_config = self._get_lr_scheduler_config(optimizer)
         cls = (
@@ -1474,6 +1539,39 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         if self.precision:
             return self.precision
         return "16-mixed" if self.device == "cuda" else "32-true"
+
+    def _pairing_kwargs(self) -> Dict[str, Any]:
+        """Dataset kwargs for ``negative_pairing="paired"`` (empty for the default layout)."""
+        if getattr(self, "negative_pairing", "random") == "random":
+            return {}
+        from mars_rec.data.dataset import InteractionsWithNegativeSamplingDataset
+
+        if not (
+            isinstance(self.project_config.dataset_class, type)
+            and issubclass(self.project_config.dataset_class, InteractionsWithNegativeSamplingDataset)
+        ):
+            raise ValueError(
+                f"negative_pairing='paired' needs a negative-sampling dataset "
+                f"(InteractionsWithNegativeSamplingDataset or a shortcut), got {self.project_config.dataset_class}"
+            )
+        if self.negatives_per_positive < 1:
+            raise ValueError(f"negatives_per_positive must be >= 1, got {self.negatives_per_positive}")
+        return {"negative_pairing": "paired", "negatives_per_positive": int(self.negatives_per_positive)}
+
+    def _configure_pairing(self, loss_fn: nn.Module) -> None:
+        """Tell a pairwise loss the paired group size, or warn once that its pairs cross users."""
+        if not hasattr(loss_fn, "group_size"):
+            return
+        group_size = 1 + int(self.negatives_per_positive) if self._pairing_kwargs() else 1
+        if group_size > 1:
+            loss_fn.group_size = group_size
+            logger.info("%s pairs each positive with its own %d negatives", self.loss_function, group_size - 1)
+        elif self.negative_proportion > 0:
+            logger.warning(
+                "loss_function=%r pairs positives with random in-batch negatives, which usually belong to other "
+                "users: it does not optimise each user's ranking. Set negative_pairing='paired' for per-user pairs.",
+                self.loss_function,
+            )
 
     def _get_loss_function(self):
         params = dict(self.loss_function_params) if self.loss_function_params else {}
@@ -1670,10 +1768,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         """
         params = super().to_str_params(only_significant=only_significant, only_public=only_public)
         if only_significant:
-            declared = dict(self.get_params())
-            for name in self._ID_NEUTRAL_AT_DEFAULT:
-                if name in params and params[name] == declared[name].serialize(declared[name]._default):
-                    del params[name]
+            drop_id_neutral_defaults(self, params, self._ID_NEUTRAL_AT_DEFAULT)
         return params
 
     def _compile_for_training(self, module: nn.Module) -> nn.Module:
@@ -1905,6 +2000,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
             self.batch_size,
             shuffle=True if sample_weights is None else False,
             sample_weights=sample_weights,
+            group_size=getattr(self.train_dataset, "group_size", 1),
         )
         return NoAutoCollationDataLoader(
             self.train_dataset,
@@ -1917,7 +2013,9 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         """DataLoader over the validation dataset, or ``None`` when the split is empty."""
         if len(self.val_data_frame) == 0:
             return None
-        batch_sampler = FasterBatchSampler(self.val_dataset, self.batch_size, shuffle=False)
+        batch_sampler = FasterBatchSampler(
+            self.val_dataset, self.batch_size, shuffle=False, group_size=getattr(self.val_dataset, "group_size", 1)
+        )
         return NoAutoCollationDataLoader(
             self.val_dataset,
             batch_sampler=batch_sampler,
@@ -2637,7 +2735,7 @@ class SupervisedModelTraining(TorchModelTraining):
 
         self._ranking_metrics = result.metrics
         self._ranking_baseline_metrics = result.baseline_metrics
-        self._ranking_protocol = result.protocol
+        self._ranking_protocol = {**result.protocol, "split": self._split_description()}
         self._ranking_confidence_intervals = result.confidence_intervals
         if result.metrics:
             self._plot_ranking_metrics(result.metrics, result.baseline_metrics, result.confidence_intervals)

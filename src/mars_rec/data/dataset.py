@@ -82,6 +82,17 @@ def _concat_outputs(positive_output, negative_output):
     return np.concatenate([positive_output, negative_output])
 
 
+#: ``negative_pairing`` values of :class:`InteractionsWithNegativeSamplingDataset`.
+NEGATIVE_PAIRINGS = ("random", "paired")
+
+
+def _take_rows(values, order: np.ndarray):
+    """``values[order]`` for an array or a tuple of arrays (aux outputs)."""
+    if isinstance(values, tuple):
+        return tuple(_take_rows(v, order) for v in values)
+    return np.asarray(values)[order]
+
+
 def literal_eval_array_columns(data_frame: pd.DataFrame, columns: List[Column], pool: Pool = None):
     """Parse list-of-values columns from their CSV string form.
 
@@ -466,9 +477,20 @@ class InteractionsWithNegativeSamplingDataset(InteractionsDataset):
     and candidate features, and labels it ``0``. Only the item choice
     differs between strategies, so this loop is shared by all of them.
 
-    :param negative_proportion: Share of negatives in the epoch, in ``[0, 1)``.
+    :param negative_proportion: Share of negatives in the epoch, in ``[0, 1)``
+        (``negative_pairing="random"`` only).
     :param sampler: The strategy; uniform when omitted. Each dataset works on
         a deep copy, so train / validation / test never share sampler state.
+    :param negative_pairing: ``"random"`` (default): negative slots follow the
+        positives and take the sampler's context rows (random interactions by
+        default), so a negative usually belongs to another user. ``"paired"``:
+        every interaction is a group of ``1 + negatives_per_positive`` rows, the
+        positive followed by negatives built on **the same row** (same user and
+        context, item replaced by the sampler). With :attr:`group_size` passed to
+        :class:`~mars_rec.torch.data.FasterBatchSampler`, batches hold whole
+        groups, so pairwise losses (``bpr``, ``ranknet``, ``lambdarank``) compare
+        each positive with its own negatives (per-user BPR).
+    :param negatives_per_positive: Negatives per positive with ``negative_pairing="paired"``.
 
     Pass it through ``ProjectConfig.dataset_extra_params={"sampler": ...}``,
     or use one of the ``InteractionsWith...Dataset`` shortcuts below.
@@ -484,9 +506,17 @@ class InteractionsWithNegativeSamplingDataset(InteractionsDataset):
         negative_proportion: float = 0.8,
         *args,
         sampler: Optional[NegativeSampler] = None,
+        negative_pairing: str = "random",
+        negatives_per_positive: int = 1,
         **kwargs,
     ) -> None:
         super().__init__(data_frame, embeddings_for_metadata, project_config, index_mapping, *args, **kwargs)
+        if negative_pairing not in NEGATIVE_PAIRINGS:
+            raise ValueError(f"negative_pairing must be one of {NEGATIVE_PAIRINGS}, got {negative_pairing!r}")
+        if int(negatives_per_positive) < 1:
+            raise ValueError(f"negatives_per_positive must be >= 1, got {negatives_per_positive}")
+        self._negative_pairing = negative_pairing
+        self._negatives_per_positive = int(negatives_per_positive)
         self._negative_proportion = negative_proportion
         self._max_item_idx = int(data_frame[project_config.item_column.name].max())
         self._sampler: NegativeSampler = copy.deepcopy(sampler) if sampler is not None else UniformNegativeSampler()
@@ -529,15 +559,60 @@ class InteractionsWithNegativeSamplingDataset(InteractionsDataset):
         """Forward a training step's per-row losses to the sampler (FairNeg)."""
         self._sampler.observe(item_idx, per_row_loss, is_negative)
 
+    @property
+    def group_size(self) -> int:
+        """Rows per (positive, negatives) group: ``1 + negatives_per_positive`` when paired, else 1."""
+        return 1 + self._negatives_per_positive if self._negative_pairing == "paired" else 1
+
     def __len__(self) -> int:
         n = super().__len__()
+        if self._negative_pairing == "paired":
+            return n * self.group_size
         return n + int((1 / (1 - self._negative_proportion) - 1) * n)
+
+    def _negatives(self, context_rows: List[int]) -> Tuple[List[np.ndarray], np.ndarray]:
+        """Negative rows built on ``context_rows``: the sampler's items, re-read metadata and candidate features."""
+        negative_input, _ = super().__getitem__(context_rows)
+        negative_output = self._convert_dtype(np.zeros(len(context_rows)), self._project_config.output_column.type)
+        negative_input = list(negative_input)
+        new_items = self._sampler.sample(context_rows, negative_input[self._item_input_index], negative_input)
+        negative_input[self._item_input_index] = new_items
+        self._relookup_metadata(negative_input, new_items)
+        return self._apply_candidate_features(negative_input, new_items), negative_output
+
+    def _paired_getitem(self, indices: List[int]) -> Tuple[Tuple[np.ndarray, ...], np.ndarray]:
+        """Rows of the paired layout, in the order of ``indices`` (index ``g * group_size + o``)."""
+        size = self.group_size
+        idx = np.asarray(indices, dtype=np.int64)
+        groups, offsets = idx // size, idx % size
+        is_positive = offsets == 0
+        positive_rows = groups[is_positive].tolist()
+        negative_rows = groups[~is_positive].tolist()
+        parts = []
+        if positive_rows:
+            parts.append(super().__getitem__(positive_rows))
+        if negative_rows:
+            parts.append(self._negatives(negative_rows))
+        if len(parts) == 1:
+            inputs, output = parts[0]
+            inputs = tuple(inputs)
+        else:
+            inputs = tuple(np.concatenate([p, n_]) for p, n_ in zip(parts[0][0], parts[1][0]))
+            output = _concat_outputs(parts[0][1], parts[1][1])
+        # Back to the requested order: positives were stacked first, then negatives.
+        stacked = np.concatenate([np.flatnonzero(is_positive), np.flatnonzero(~is_positive)])
+        order = np.argsort(stacked, kind="stable")
+        if np.array_equal(order, np.arange(len(order))):
+            return inputs, output
+        return tuple(_take_rows(x, order) for x in inputs), _take_rows(output, order)
 
     def __getitem__(self, indices: Union[int, List[int], slice]) -> Tuple[Tuple[np.ndarray, ...], np.ndarray]:
         if isinstance(indices, int):
             indices = [indices]
         if isinstance(indices, slice):
             indices = list(range(len(self))[indices])
+        if self._negative_pairing == "paired":
+            return self._paired_getitem(indices)
 
         n = super().__len__()
         positive_indices = [index for index in indices if index < n]
@@ -547,14 +622,7 @@ class InteractionsWithNegativeSamplingDataset(InteractionsDataset):
             return positive_input, positive_output
 
         context_rows = self._sampler.context_rows(negative_slots, n)
-        negative_input, _ = super().__getitem__(context_rows)
-        negative_output = self._convert_dtype(np.zeros(len(negative_slots)), self._project_config.output_column.type)
-
-        negative_input = list(negative_input)
-        new_items = self._sampler.sample(context_rows, negative_input[self._item_input_index], negative_input)
-        negative_input[self._item_input_index] = new_items
-        self._relookup_metadata(negative_input, new_items)
-        negative_input = self._apply_candidate_features(negative_input, new_items)
+        negative_input, negative_output = self._negatives(context_rows)
 
         if not positive_indices:
             return tuple(negative_input), negative_output
