@@ -142,6 +142,7 @@ from mars_rec.utils.files import (
     find_checkpoint,
     get_architecture_path,
     get_eval_dir,
+    get_per_query_path,
     get_eval_plot_path,
     get_eval_results_path,
     get_history_path,
@@ -2451,6 +2452,31 @@ class SupervisedModelTraining(TorchModelTraining):
         predictions_path = ensure_parent_dir(get_test_set_predictions_path(self.eval_output_dir))
         predictions.to_csv(predictions_path, index=False)
         logger.info("Test predictions saved → %s", predictions_path)
+        self._save_per_query_metrics(result, rev_users, rev_items)
+
+    def _save_per_query_metrics(self, result: RankingResult, rev_users: Dict, rev_items: Dict) -> None:
+        """Write ``per_query.parquet``: one row per ranked query, for paired tests (``mars-rec compare``).
+
+        ``query`` is the position of the query's row in the evaluated frame and
+        ``relevant`` its ground truth, so two runs can be checked to rank the
+        same queries. Raw user / item ids (as strings) keep the file readable
+        whatever the run's index mapping.
+        """
+        if not result.per_query:
+            return
+        frame = pd.DataFrame(
+            {
+                "user": [str(rev_users.get(int(u), u)) for u in result.queries.users],
+                "query": result.queries.positions.astype(np.int64),
+                "relevant": [
+                    "|".join(sorted(str(rev_items.get(int(i), i)) for i in rel)) for rel in result.queries.relevant
+                ],
+                **{name: values.astype(np.float64) for name, values in result.per_query.items()},
+            }
+        )
+        path = ensure_parent_dir(get_per_query_path(self.eval_output_dir))
+        frame.to_parquet(path, index=False)
+        logger.info("Per-query ranking metrics saved → %s", path)
 
     def _get_roc_auc_dataset(self) -> Dataset:
         """Return the dataset used for ROC-AUC inference.
