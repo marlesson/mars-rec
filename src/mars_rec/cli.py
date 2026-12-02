@@ -711,6 +711,16 @@ def list_runs(project, limit):
 )
 @click.option("--plot", "plot_path", default=None, help="With --pareto: write the front (first two objectives) here.")
 @click.option("--sweep", "sweep_name", default=None, help="Only the runs of this sweep (id or directory, see `sweep`).")
+@click.option(
+    "--include-rerank-grids",
+    "rerank_grids",
+    is_flag=False,
+    flag_value="all",
+    default=None,
+    help="With --budget / --pareto: every configuration of the runs' reranker grids "
+    "(eval/<name>/rerank/summary.csv, `evaluate --reranker-grid`) becomes a candidate, grouped as "
+    "'<run group>/<grid family>'. Optionally a grid name (default: every grid).",
+)
 def results(
     project,
     metric,
@@ -725,6 +735,7 @@ def results(
     group_by,
     plot_path,
     sweep_name,
+    rerank_grids,
 ):
     """Compare results across training runs.
 
@@ -762,12 +773,13 @@ def results(
                 group_seeds=group_seeds,
                 plot_path=plot_path,
                 limit=limit,
+                rerank_grids=rerank_grids,
             )
         except ValueError as exc:
             raise click.UsageError(str(exc)) from exc
         return
-    if plot_path or group_by:
-        raise click.UsageError("--plot / --group-by need --pareto or --budget.")
+    if plot_path or group_by or rerank_grids:
+        raise click.UsageError("--plot / --group-by / --include-rerank-grids need --pareto or --budget.")
 
     if not runs:
         click.echo("No training runs found.")
@@ -867,11 +879,33 @@ def _run_group(params: dict, group_by) -> str:
     return value if isinstance(value, str) else json.dumps(value, sort_keys=True, default=str)
 
 
-def _tradeoff_frame(runs, metrics, group_by, group_seeds):
-    """One row per run (or per configuration with ``group_seeds``): ``val:<m>`` / ``test:<m>`` columns."""
+def _rerank_grid_summaries(run_dir: str, name: str):
+    """``[(grid name, summary DataFrame)]`` of a run's reranker grids (``name="all"``: every one)."""
     import pandas as pd
 
-    from mars_rec.tradeoff import aggregate_seeds, split_metrics
+    from mars_rec.utils.files import EVAL_DIR
+
+    root = os.path.join(run_dir, EVAL_DIR)
+    names = sorted(os.listdir(root)) if os.path.isdir(root) else []
+    if name != "all":
+        names = [n for n in names if n == name]
+    out = []
+    for grid in names:
+        path = os.path.join(root, grid, "rerank", "summary.csv")
+        if os.path.exists(path):
+            out.append((grid, pd.read_csv(path)))
+    return out
+
+
+def _tradeoff_frame(runs, metrics, group_by, group_seeds, rerank_grids=None):
+    """One row per run (or per configuration with ``group_seeds``): ``val:<m>`` / ``test:<m>`` columns.
+
+    With ``rerank_grids``, the runs' reranker-grid configurations are added as rows
+    (:func:`mars_rec.tradeoff.grid_rows`).
+    """
+    import pandas as pd
+
+    from mars_rec.tradeoff import aggregate_seeds, grid_rows, split_metrics
 
     if group_by and group_by.startswith("re:"):
         try:
@@ -886,9 +920,13 @@ def _tradeoff_frame(runs, metrics, group_by, group_seeds):
                 "task_id": run["task_id"],
                 "group": _run_group(p, group_by),
                 "_config": json.dumps({k: v for k, v in p.items() if k != "seed"}, sort_keys=True, default=str),
+                "source": "run",
                 **split_metrics(run["best_metrics"], run.get("val_eval"), metrics),
             }
         )
+        if rerank_grids:
+            for grid, summary in _rerank_grid_summaries(run["path"], rerank_grids):
+                rows.extend(grid_rows(summary, metrics, run["task_id"], rows[-1]["group"], rows[-1]["_config"], grid))
     frame = pd.DataFrame(rows)
     if group_seeds and len(frame):
         frame = aggregate_seeds(frame, "_config")
@@ -907,15 +945,21 @@ def _cell(row, col):
     return _fmt(row.get(col), row.get(f"{col}_std"))
 
 
-def _tradeoff_report(runs, pareto, budget, objective, select_on, group_by, group_seeds, plot_path, limit):
+def _tradeoff_report(
+    runs, pareto, budget, objective, select_on, group_by, group_seeds, plot_path, limit, rerank_grids=None
+):
     """``mars-rec results --pareto / --budget``."""
     import pandas as pd
 
     with pd.option_context("display.max_colwidth", None, "display.width", None, "display.max_columns", None):
-        _tradeoff_report_body(runs, pareto, budget, objective, select_on, group_by, group_seeds, plot_path, limit)
+        _tradeoff_report_body(
+            runs, pareto, budget, objective, select_on, group_by, group_seeds, plot_path, limit, rerank_grids
+        )
 
 
-def _tradeoff_report_body(runs, pareto, budget, objective, select_on, group_by, group_seeds, plot_path, limit):
+def _tradeoff_report_body(
+    runs, pareto, budget, objective, select_on, group_by, group_seeds, plot_path, limit, rerank_grids=None
+):
     import pandas as pd
 
     from mars_rec.tradeoff import (
@@ -937,7 +981,19 @@ def _tradeoff_report_body(runs, pareto, budget, objective, select_on, group_by, 
     if not runs:
         click.echo("No training runs found.")
         return
-    frame = _tradeoff_frame(runs, list(dict.fromkeys(metrics)), group_by, group_seeds)
+    frame = _tradeoff_frame(runs, list(dict.fromkeys(metrics)), group_by, group_seeds, rerank_grids)
+    if rerank_grids:
+        n_grid = int((frame["source"] == "grid").sum())
+        if not n_grid:
+            raise ValueError(
+                f"no reranker grid {'' if rerank_grids == 'all' else repr(rerank_grids) + ' '}in the listed runs "
+                "(mars-rec evaluate --reranker-grid writes eval/<name>/rerank/summary.csv)"
+            )
+        click.echo(
+            f"{n_grid} reranker-grid configuration(s) included. Their validation metrics come from the grid's "
+            "validation evaluation (sample_size_eval queries), the runs' from the kept epoch "
+            "(val_ranking_sample_size queries).\n"
+        )
     other = "test"  # the chosen runs are always reported on test
     if select_on == "test":
         click.echo("WARNING: selecting on the test split; the reported test numbers are optimistic.\n")
@@ -1141,8 +1197,14 @@ def _align_per_query(frames: dict, intersect: bool):
 @cli.command("compare")
 @click.option(
     "--task-ids",
-    required=True,
+    default=None,
     help="Comma-separated task ids (two or more), compared pairwise. With --grid: the one run whose grid to compare.",
+)
+@click.option(
+    "--units",
+    default=None,
+    help="Instead of --task-ids: comma-separated runs and / or reranker-grid configurations of any run, "
+    "'<task_id>' (eval --eval) or '<task_id>:<grid>/<config>' (on --grid-split), compared pairwise.",
 )
 @click.option(
     "--metric",
@@ -1192,6 +1254,7 @@ def _align_per_query(frames: dict, intersect: bool):
 )
 def compare(
     task_ids,
+    units,
     metrics,
     eval_name,
     test_name,
@@ -1218,14 +1281,23 @@ def compare(
 
     With ``--grid NAME --configs a,b``, the units compared are configurations of
     one run's reranker grid (``mars-rec evaluate --reranker-grid``), on the
-    ``--grid-split`` queries.
+    ``--grid-split`` queries. With ``--units``, runs and grid configurations of
+    different runs can be mixed (``<task_id>`` and ``<task_id>:<grid>/<config>``),
+    as long as their query sets match.
     """
-    import itertools
-
-    import pandas as pd
-
-    from mars_rec.stats import PAIRED_TESTS, holm as holm_adjust, per_user_means
-
+    if (task_ids is None) == (units is None):
+        raise click.UsageError("give either --task-ids or --units")
+    if units is not None:
+        if grid_name is not None or configs is not None:
+            raise click.UsageError(
+                "--units names grid configurations itself ('<task_id>:<grid>/<config>'): drop --grid"
+            )
+        ids = [u.strip() for u in units.split(",") if u.strip()]
+        if len(ids) < 2 or len(set(ids)) != len(ids):
+            raise click.BadParameter("give two or more distinct units", param_hint="--units")
+        frames = {u: _load_unit(u, eval_name, grid_split) for u in ids}
+        aligned = _align_per_query(frames, intersect)
+        return _compare_aligned(aligned, ids, metrics, test_name, n_resamples, level, seed, by, holm, as_json)
     ids = [t.strip() for t in task_ids.split(",") if t.strip()]
     if grid_name is not None:
         if len(ids) != 1:
@@ -1242,6 +1314,28 @@ def compare(
             raise click.BadParameter("give two or more distinct task ids", param_hint="--task-ids")
         frames = {t: _load_per_query(t, eval_name) for t in ids}
     aligned = _align_per_query(frames, intersect)
+    return _compare_aligned(aligned, ids, metrics, test_name, n_resamples, level, seed, by, holm, as_json)
+
+
+def _load_unit(unit: str, eval_name: str, grid_split: str):
+    """Per-query metrics of a ``compare --units`` unit: ``<task_id>`` or ``<task_id>:<grid>/<config>``."""
+    run, sep, grid_config = unit.rpartition(":")
+    if sep and "/" in grid_config:
+        grid, _, config = grid_config.partition("/")
+        if not grid or not config:
+            raise click.BadParameter(f"unit {unit!r}: expected '<task_id>:<grid>/<config>'", param_hint="--units")
+        return _load_per_query(run, grid, (grid_split, config))
+    return _load_per_query(unit, eval_name)
+
+
+def _compare_aligned(aligned, ids, metrics, test_name, n_resamples, level, seed, by, holm, as_json):
+    """The paired tests of ``compare`` on per-query frames aligned by :func:`_align_per_query`."""
+    import itertools
+
+    import pandas as pd
+
+    from mars_rec.stats import PAIRED_TESTS, holm as holm_adjust, per_user_means
+
     reference = aligned[ids[0]]
     for metric in metrics:
         if metric not in reference.columns:

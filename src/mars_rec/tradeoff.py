@@ -122,6 +122,44 @@ def _number(value: Any) -> float:
     return value
 
 
+def grid_rows(
+    summary: pd.DataFrame,
+    metrics: Sequence[str],
+    run_task_id: str,
+    run_group: str,
+    run_config: str,
+    grid_name: str,
+    include_identity: bool = False,
+) -> List[Dict[str, Any]]:
+    """Candidate rows of a reranker grid (``eval/<grid>/rerank/summary.csv``) of one run.
+
+    One row per configuration, with ``val:<m>`` / ``test:<m>`` from the grid's
+    per-split rows, ``task_id`` ``<run>/<grid>/<config>``, ``group``
+    ``<run group>/<grid family>`` (each post-processing family is selected on its
+    own) and ``_config`` = the run's configuration key plus the grid and
+    configuration names (so ``aggregate_seeds`` merges the same configuration
+    of runs that differ only in ``seed``). The ``identity`` configuration is the
+    run itself and is left out unless ``include_identity``.
+    """
+    rows: List[Dict[str, Any]] = []
+    for (config, family), part in summary.groupby(["config", "family"], sort=False):
+        if config == "identity" and not include_identity:
+            continue
+        row: Dict[str, Any] = {
+            "task_id": f"{run_task_id}/{grid_name}/{config}",
+            "group": f"{run_group}/{family}",
+            "_config": f"{run_config}|{grid_name}|{config}",
+            "source": "grid",
+        }
+        for split in SPLITS:
+            values = part[part["split"] == split]
+            for metric in metrics:
+                value = values[metric].iloc[0] if len(values) and metric in values else math.nan
+                row[column(split, metric)] = _number(value)
+        rows.append(row)
+    return rows
+
+
 def _oriented(frame: pd.DataFrame, split: str, objectives: Sequence[Tuple[str, str]]) -> np.ndarray:
     """Objective values as a lower-is-better matrix."""
     cols = [frame[column(split, m)].to_numpy(dtype=float) * (1.0 if mode == "min" else -1.0) for m, mode in objectives]
@@ -245,6 +283,7 @@ __all__ = [
     "aggregate_seeds",
     "budget_selection",
     "column",
+    "grid_rows",
     "pareto_front",
     "pareto_mask",
     "parse_budget",
