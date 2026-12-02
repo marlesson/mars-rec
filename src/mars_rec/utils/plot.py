@@ -166,18 +166,24 @@ def _display_name(metric: str) -> str:
 
 
 def selected_epoch_row(
-    history_df: pd.DataFrame, monitor_metric: str = "val_loss", monitor_mode: str = "min"
+    history_df: pd.DataFrame, monitor_metric: str = "val_loss", monitor_mode: str = "min", constraint: str = ""
 ) -> Optional[int]:
     """Row of ``history_df`` that ``ModelCheckpoint`` kept: best ``monitor_metric`` for ``monitor_mode``.
 
-    Same rule as ``metadata.json``'s ``history.best_epoch``. ``None`` when the
-    column is missing or empty.
+    Same rule as ``metadata.json``'s ``history.best_epoch``, including the
+    ``monitor_constraint`` selection (:func:`mars_rec.selection.select_epoch`).
+    ``None`` when the column is missing or empty.
     """
     if monitor_metric not in history_df.columns:
         return None
     values = history_df[monitor_metric].dropna()
     if values.empty:
         return None
+    if constraint:
+        from mars_rec.selection import parse_constraints, select_epoch
+
+        label, _ = select_epoch(history_df, monitor_metric, monitor_mode, parse_constraints(constraint))
+        return None if label is None else int(history_df.index.get_loc(label))
     label = values.idxmax() if monitor_mode == "max" else values.idxmin()
     return int(history_df.index.get_loc(label))
 
@@ -236,6 +242,7 @@ def plot_history(
     extra_info: Optional[dict] = None,
     monitor_metric: Optional[str] = None,
     monitor_mode: Optional[str] = None,
+    constraint: str = "",
 ) -> Figure:
     """Plot training history curves (train vs validation) for each metric.
 
@@ -252,7 +259,13 @@ def plot_history(
         extra_info: Dict of extra metadata to show (e.g. lr, batch_size).
         monitor_metric: Metric that selected the checkpoint (default ``val_loss``).
         monitor_mode: ``"min"`` or ``"max"`` (default ``"min"``).
+        constraint: ``monitor_constraint`` of the run. The kept epoch follows the
+            constrained rule, and every constrained validation-only metric gets a
+            panel with its bound as a dotted line.
     """
+    from mars_rec.selection import parse_constraints
+
+    bounds = parse_constraints(constraint)
     monitor_metric = monitor_metric or "val_loss"
     monitor_mode = monitor_mode or "min"
     columns = list(history_df.columns)
@@ -264,17 +277,25 @@ def plot_history(
     panels: List[Tuple[str, List[Tuple[str, str, str]]]] = []
     if monitor_metric in columns and monitor_metric.startswith("val_") and monitor_metric[4:] not in train_metrics:
         panels.append((monitor_metric, [("Validation", monitor_metric, VALIDATION_COLOR)]))
+    for bound in bounds:
+        name = bound.metric
+        if name in columns and name.startswith("val_") and name[4:] not in train_metrics and name != monitor_metric:
+            if name not in [p for p, _ in panels]:
+                panels.append((name, [("Validation", name, VALIDATION_COLOR)]))
     for metric in train_metrics:
         series = [("Train", metric, TRAIN_COLOR)]
         if f"val_{metric}" in columns:
             series.append(("Validation", f"val_{metric}", VALIDATION_COLOR))
         panels.append((metric, series))
 
-    row = selected_epoch_row(history_df, monitor_metric, monitor_mode)
+    row = selected_epoch_row(history_df, monitor_metric, monitor_mode, constraint)
     selected = None if row is None else epochs[row]
     lines = [_subtitle(task_id, extra_info)]
     if selected is not None:
-        lines.append(f"Checkpoint: epoch {selected:g}, the {monitor_mode} of {monitor_metric} (dashed line)")
+        rule = f"the {monitor_mode} of {monitor_metric}"
+        if bounds:
+            rule += " subject to " + ", ".join(str(b) for b in bounds)
+        lines.append(f"Checkpoint: epoch {selected:g}, {rule} (dashed line)")
 
     fig, header, axes = _figure(max(1, len(panels)), panel_size=(5.0, 3.5), header_lines=len(lines))
     _draw_header(header, "Training history", model_name, lines)
@@ -321,9 +342,14 @@ def plot_history(
                     fontweight="bold",
                 )
 
+        for bound in bounds:
+            if any(column == bound.metric for _, column, _ in series):
+                ax.axhline(bound.bound, color=INK_MUTED, linestyle=":", linewidth=1.2, zorder=1)
         title = _display_name(metric)
         if metric == monitor_metric or f"val_{metric}" == monitor_metric:
             title += "  ·  monitored"
+        elif any(b.metric in (metric, f"val_{metric}") for b in bounds):
+            title += "  ·  constrained"
         ax.set_title(title)
         ax.set_xlabel("Epoch", color=INK_MUTED, fontsize=9)
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))

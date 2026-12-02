@@ -36,6 +36,7 @@ parameters). Others belong in your project.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
@@ -356,7 +357,157 @@ def rerank_queries(
     return [s if s is not None else np.empty(0, dtype=np.int64) for s in served]
 
 
+# ---------------------------------------------------------------------------
+# Grids of configurations
+# ---------------------------------------------------------------------------
+
+_SAFE_NAME = re.compile(r"[^A-Za-z0-9._=+-]+")
+
+
+@dataclass
+class RerankConfig:
+    """One reranker configuration of a grid: a name, its family, the class path and its parameters."""
+
+    name: str
+    family: str
+    reranker: str
+    params: Dict[str, Any] = field(default_factory=dict)
+
+    def build(self) -> Reranker:
+        """A fresh reranker instance (so stateful rerankers never share state across configurations)."""
+        return load_reranker(self.reranker, self.params)
+
+
+def _format_value(value: Any) -> str:
+    if isinstance(value, float):
+        return f"{value:g}"
+    if isinstance(value, (dict, list, tuple)):
+        import json
+
+        return json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return str(value)
+
+
+def _entry_configs(entry: Mapping[str, Any], position: int) -> List[RerankConfig]:
+    import itertools
+
+    unknown = set(entry) - {"reranker", "params", "name"}
+    if unknown:
+        raise ValueError(
+            f"reranker grid entry {position}: unknown key(s) {sorted(unknown)} (use reranker, params, name)"
+        )
+    if "reranker" not in entry:
+        raise ValueError(f"reranker grid entry {position}: missing 'reranker' (the dotted class path)")
+    path = str(entry["reranker"])
+    family = str(entry.get("name") or path.rsplit(".", 1)[-1])
+    params = dict(entry.get("params") or {})
+    # A list value is a list of values to try; a literal list parameter is written [[...]].
+    varying = [k for k, v in params.items() if isinstance(v, (list, tuple))]
+    for k in varying:
+        if len(params[k]) == 0:
+            raise ValueError(f"reranker grid entry {position}: parameter {k!r} has an empty list of values")
+    out = []
+    for values in itertools.product(*(params[k] for k in varying)) if varying else [()]:
+        combo = dict(params)
+        combo.update(zip(varying, values))
+        suffix = "_".join(f"{k}={_format_value(combo[k])}" for k in varying)
+        name = _SAFE_NAME.sub("-", f"{family}__{suffix}" if suffix else family).strip("-")
+        out.append(RerankConfig(name=name, family=family, reranker=path, params=combo))
+    return out
+
+
+def expand_reranker_grid(spec: Mapping[str, Any], include_identity: bool = True) -> List[RerankConfig]:
+    """Configurations of a reranker grid, the identity reference first.
+
+    ``spec`` is either one entry (``{"reranker": ..., "params": {...}, "name": ...}``)
+    or ``{"rerankers": [entry, ...]}``. Every list-valued parameter is a list of
+    values to try, and an entry expands to the Cartesian product of its lists
+    (write a literal list parameter as ``[[...]]``). Configuration names are
+    ``<name or class>__<param>=<value>_...``; ``name`` is also the family the
+    validation-based selection picks one configuration of.
+
+    :raises ValueError: unknown keys, missing class path, empty value lists or duplicate names.
+    """
+    entries = spec.get("rerankers") if "rerankers" in spec else [spec]
+    if not isinstance(entries, (list, tuple)) or not entries:
+        raise ValueError("a reranker grid needs at least one entry ('rerankers' list or one 'reranker')")
+    configs = [RerankConfig("identity", "identity", "mars_rec.reranking.IdentityReranker")] if include_identity else []
+    for position, entry in enumerate(entries):
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"reranker grid entry {position} must be a mapping, got {type(entry).__name__}")
+        configs.extend(_entry_configs(entry, position))
+    names = [c.name for c in configs]
+    duplicates = sorted({n for n in names if names.count(n) > 1})
+    if duplicates:
+        raise ValueError(f"reranker grid: duplicate configuration names {duplicates}; give entries distinct 'name's")
+    return configs
+
+
+def parse_objective(text: str) -> tuple:
+    """``"ndcg@10:max"`` → ``("ndcg@10", "max")``; the mode defaults to ``max``."""
+    metric, _, mode = str(text).partition(":")
+    metric, mode = metric.strip(), (mode.strip() or "max")
+    if not metric or mode not in ("min", "max"):
+        raise ValueError(f"objective {text!r} must be '<metric>[:min|max]', e.g. 'ndcg@10:max'")
+    return metric, mode
+
+
+def select_configurations(summary: Any, objective: str, constraint: str = "", select_on: str = "val") -> Any:
+    """Per family, the configuration chosen on ``select_on`` and its rows on every split.
+
+    ``summary`` is the grid's ``summary.csv`` (one row per split and configuration).
+    Within each family, the configuration with the best ``objective`` among those
+    satisfying ``constraint`` on the ``select_on`` split is chosen
+    (:func:`mars_rec.selection.constrained_score`: when none is feasible, the
+    closest one). Returns one row per family with ``config``, ``feasible``, the
+    selection-split objective and constraint values, and the other splits' values
+    prefixed with the split name (``test_ndcg@10``, ...).
+    """
+    import pandas as pd
+
+    from mars_rec.selection import constrained_score, parse_constraints
+
+    metric, mode = parse_objective(objective)
+    constraints = parse_constraints(constraint)
+    chosen_split = summary[summary["split"] == select_on]
+    if chosen_split.empty:
+        raise ValueError(f"the grid has no {select_on!r} rows to select on: evaluate that split too")
+    for name in [metric] + [c.metric for c in constraints]:
+        if name not in summary.columns:
+            raise ValueError(f"{name!r} is not a column of the grid summary")
+    rows = []
+    for family, group in chosen_split.groupby("family", sort=False):
+        scored = [
+            (constrained_score(row.to_dict(), metric, mode, constraints), position)
+            for position, (_, row) in enumerate(group.iterrows())
+        ]
+        (_, feasible), best = min(scored, key=lambda item: (item[0][0], item[1]))
+        pick = group.iloc[best]
+        out = {"family": family, "config": pick["config"], "selected_on": select_on, "feasible": feasible}
+        for name in dict.fromkeys([metric] + [c.metric for c in constraints]):
+            out[f"{select_on}_{name}"] = pick[name]
+            for split in summary["split"].unique():
+                if split == select_on:
+                    continue
+                other = summary[(summary["split"] == split) & (summary["config"] == pick["config"])]
+                out[f"{split}_{name}"] = other[name].iloc[0] if len(other) else float("nan")
+        rows.append(out)
+    return pd.DataFrame(rows)
+
+
+def load_reranker_grid(path: str, include_identity: bool = True) -> List[RerankConfig]:
+    """:func:`expand_reranker_grid` of a ``.toml`` / ``.yaml`` / ``.json`` grid file."""
+    from mars_rec.run_config import read_run_config
+
+    return expand_reranker_grid(read_run_config(path), include_identity=include_identity)
+
+
 __all__ = [
+    "RerankConfig",
+    "expand_reranker_grid",
+    "parse_objective",
+    "select_configurations",
+    "load_reranker_grid",
     "RerankContext",
     "RerankQuery",
     "Reranker",

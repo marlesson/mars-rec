@@ -276,5 +276,38 @@ Every metric is logged to `history.csv` as `val_<name>`. The queries and candida
 the evaluation restores every random generator, so training itself is unchanged. Higher-is-better
 metrics require `--monitor-mode max`; the default `min` would keep the worst epoch and is rejected.
 
+### Exposure metrics per epoch
+
+With `ranking_item_group_column` set, the validation split is ranked every epoch even when
+`val_loss` is monitored, and every [item-group exposure](#item-group-exposure) metric is logged as
+`val_<name>` (`val_exposure_tv@10`, `val_group_share_<group>@10`, ...). The fairness / relevance
+trade-off can then be followed epoch by epoch in `history.csv`. These metrics can be monitored too:
+lower-is-better ones (`exposure_tv/kl/js`, `ndkl`, `max_skew`, `rsp`, `reo`) need
+`--monitor-mode min`, and higher-is-better ones (`min_share_ratio`, `min_skew`, `recall_min`) need
+`max`.
+
+### Constrained epoch selection
+
+Selecting by relevance alone keeps the least fair epoch of a model that trades relevance for
+exposure. `monitor_constraint` keeps the best `monitor_metric` **among the epochs that satisfy every
+clause**:
+
+```bash
+mars-rec run supervised ... --ranking-item-group-column provider \
+  --monitor-metric val_ndcg@10 --monitor-mode max \
+  --monitor-constraint "val_exposure_tv@10<=0.1,val_coverage@10>=0.4"
+```
+
+- A clause is `<metric><op><value>`, with `op` one of `<=`, `>=`, `<`, `>`, on any logged metric
+  (`val_loss`, ranking, exposure and Lightning metrics). A metric the run does not log fails at the
+  end of the first epoch, listing the logged ones.
+- The checkpoint and early stopping follow the constrained score
+  ([`mars_rec.selection`](../reference/api/selection.md)). A feasible epoch always beats an infeasible
+  one. When no epoch is feasible, the epoch with the smallest total relative violation is kept and a
+  warning is logged. On ties, the first epoch wins.
+- `metadata.json` records `history.constraint` and `history.best_epoch_feasible`. `history.best_epoch`,
+  `training/plot_history.png` (dotted bound lines) and `mars-rec results` all use the same rule.
+- The parameter is left out of the `task_id` while it is empty.
+
 [sampled]: https://research.google/pubs/on-sampled-metrics-for-item-recommendation/
 [beyond]: https://research.ucc.ie/en/publications/diversity-serendipity-novelty-and-coverage-a-survey-and-empirical/

@@ -51,7 +51,7 @@ import time
 import warnings
 from contextlib import redirect_stdout
 from copy import deepcopy
-from typing import Type, Dict, Iterable, List, Optional, Tuple, Any
+from typing import Type, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Any
 import luigi
 import numpy as np
 import pandas as pd
@@ -103,6 +103,7 @@ from mars_rec.evaluation import (
     POSITION_WEIGHTS,
     InteractionHistory,
     ItemGroups,
+    group_metric_direction,
     is_group_metric,
     RankingResult,
     build_ranking_queries,
@@ -113,6 +114,7 @@ from mars_rec.evaluation import (
 )
 from mars_rec.filtering import AvailableItemsColumnProvider, CandidateProvider
 from mars_rec.meta_config import IOType, ProjectConfig
+from mars_rec.selection import CONSTRAINED_SCORE_KEY, parse_constraints, select_epoch
 from mars_rec.model.abstract import RecommenderModule, has_factorized_scoring
 from mars_rec.model.contract import check_validation_loss, preserved_random_state, validate_model_contract
 from mars_rec.torch.data import NoAutoCollationDataLoader, FasterBatchSampler
@@ -822,6 +824,19 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
                 f"monitor_metric={self.monitor_metric!r} is higher-is-better: set monitor_mode='max' "
                 f"(got {self.monitor_mode!r}, which would keep the worst epoch)"
             )
+        direction = group_metric_direction(metric) if metric else None
+        if direction and self.monitor_mode != direction:
+            better = "lower" if direction == "min" else "higher"
+            raise ValueError(
+                f"monitor_metric={self.monitor_metric!r} is {better}-is-better: set monitor_mode={direction!r} "
+                f"(got {self.monitor_mode!r}, which would keep the worst epoch)"
+            )
+        self.constraints = parse_constraints(self.monitor_constraint)
+        group_metrics = [m for m in [metric] + [self._val_ranking_name(c.metric) for c in self.constraints] if m]
+        if not self.ranking_item_group_column and any(is_group_metric(m) for m in group_metrics):
+            raise ValueError(
+                "monitor_metric / monitor_constraint name an item-group exposure metric: set ranking_item_group_column"
+            )
 
     @property
     def monitored_ranking_metric(self) -> Optional[str]:
@@ -830,11 +845,33 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         Monitoring one turns on the per-epoch ranking evaluation of the
         validation split (:meth:`_validation_ranking_metrics`).
         """
-        name = self.monitor_metric
+        return self._val_ranking_name(self.monitor_metric)
+
+    @staticmethod
+    def _val_ranking_name(name: str) -> Optional[str]:
+        """``val_<ranking or group exposure metric>`` → the metric name, else ``None``."""
         if not name.startswith("val_"):
             return None
         name = name[len("val_") :]
-        return name if name in ranking_metric_names(range(1, 101)) else None
+        return name if name in ranking_metric_names(range(1, 101)) or is_group_metric(name) else None
+
+    @property
+    def validation_ranking_enabled(self) -> bool:
+        """Whether the validation split is ranked every epoch (:class:`RankingValidationCallback`).
+
+        When a ranking / group exposure metric is monitored or constrained, and
+        whenever ``ranking_item_group_column`` is set (so the ``val_`` exposure
+        metrics are in ``history.csv``).
+        """
+        constrained = any(self._val_ranking_name(c.metric) for c in getattr(self, "constraints", []))
+        return bool(self.monitored_ranking_metric or constrained or self.ranking_item_group_column)
+
+    @property
+    def selection_monitor(self) -> Tuple[str, str]:
+        """``(metric, mode)`` the checkpoint and early stopping follow: the constrained score when constrained."""
+        if self.constraints:
+            return CONSTRAINED_SCORE_KEY, "min"
+        return self.monitor_metric, self.monitor_mode
 
     recommender_module_class: str = luigi.Parameter(
         description="Should be like mars_rec.model.base_model.LogisticRegression",
@@ -863,6 +900,10 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
     early_stopping_min_delta: float = luigi.FloatParameter(default=1e-3)
     monitor_metric: str = luigi.Parameter(default="val_loss")
     monitor_mode: str = luigi.Parameter(default="min")
+    # Constrained epoch selection: "<metric><op><value>[,...]" (e.g. "val_exposure_tv@10<=0.1").
+    # The kept epoch is the best monitor_metric among the epochs satisfying every clause, or the
+    # closest to feasibility when none does (mars_rec.selection). ID-neutral while empty.
+    monitor_constraint: str = luigi.Parameter(default="")
     generator_workers: int = luigi.IntParameter(default=0)
     pin_memory: bool = luigi.BoolParameter(default=False)
     # Lightning precision string (``"32-true"``, ``"16-mixed"``, ``"bf16-mixed"``).
@@ -882,6 +923,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         "ranking_item_group_column",
         "ranking_group_target",
         "ranking_group_position_weight",
+        "monitor_constraint",
     ) + SPLIT_STRATEGY_PARAMS
 
     # Ranking validation (``monitor_metric="val_ndcg@10"`` etc.): queries ranked per epoch.
@@ -1105,6 +1147,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
             extra_info=plot_meta,
             monitor_metric=self.monitor_metric,
             monitor_mode=self.monitor_mode,
+            constraint=self.monitor_constraint,
         )
         history_fig.savefig(
             ensure_parent_dir(get_plot_history_path(self.task_dir, legacy=False)),
@@ -1223,7 +1266,18 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
                 if monitor in hist_df.columns:
                     valid_vals = hist_df[monitor].dropna()
                     if len(valid_vals) > 0:
-                        if self.monitor_mode == "min":
+                        if self.constraints:
+                            # Same rule as the checkpoint (ConstrainedSelectionCallback).
+                            best_epoch, feasible = select_epoch(hist_df, monitor, self.monitor_mode, self.constraints)
+                            history_summary["constraint"] = ",".join(str(c) for c in self.constraints)
+                            history_summary["best_epoch_feasible"] = feasible
+                            if not feasible:
+                                logger.warning(
+                                    "No epoch satisfies monitor_constraint=%r: kept epoch %d, the closest to it",
+                                    self.monitor_constraint,
+                                    best_epoch,
+                                )
+                        elif self.monitor_mode == "min":
                             best_epoch = int(valid_vals.idxmin())
                         else:
                             best_epoch = int(valid_vals.idxmax())
@@ -1509,22 +1563,30 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         return cfg
 
     def _get_callbacks(self):
+        monitor, mode = self.selection_monitor
+        constrained = []
+        if self.constraints:
+            from mars_rec.torch.callbacks import ConstrainedSelectionCallback
+
+            # Before EarlyStopping: it publishes the score both callbacks monitor.
+            constrained = [ConstrainedSelectionCallback(self.monitor_metric, self.monitor_mode, self.constraints)]
         callbacks = [
             *self._get_extra_callbacks(),
+            *constrained,
             ModelCheckpoint(
                 dirpath=get_model_dir(self.task_dir),
                 filename=CHECKPOINT_NAME,
                 # Always overwrite ``weights.ckpt`` instead of writing ``weights-v1.ckpt``.
                 enable_version_counter=False,
                 save_top_k=1,
-                monitor=self.monitor_metric,
-                mode=self.monitor_mode,
+                monitor=monitor,
+                mode=mode,
             ),
             EarlyStopping(
                 patience=self.early_stopping_patience,
                 min_delta=self.early_stopping_min_delta,
-                monitor=self.monitor_metric,
-                mode=self.monitor_mode,
+                monitor=monitor,
+                mode=mode,
             ),
         ]
 
@@ -1555,8 +1617,8 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
             from mars_rec.torch.callbacks import DynamicNegativeMiningCallback
 
             callbacks.append(DynamicNegativeMiningCallback())
-        # Ranking metrics on the validation split every epoch, when monitored.
-        if self.monitored_ranking_metric:
+        # Ranking metrics on the validation split every epoch, when monitored / constrained / grouped.
+        if self.validation_ranking_enabled:
             from mars_rec.torch.callbacks import RankingValidationCallback
 
             callbacks.append(RankingValidationCallback(self._validation_ranking_metrics))
@@ -2564,7 +2626,11 @@ class SupervisedModelTraining(TorchModelTraining):
         """
         if not hasattr(self, "_val_ranking_setup"):
             if len(self.val_data_frame) == 0:
-                raise ValueError(f"monitor_metric={self.monitor_metric!r} needs a validation split (val_size > 0)")
+                raise ValueError(
+                    f"ranking the validation split every epoch (monitor_metric={self.monitor_metric!r}, "
+                    f"monitor_constraint={self.monitor_constraint!r}, "
+                    f"ranking_item_group_column={self.ranking_item_group_column!r}) needs a validation split (val_size > 0)"
+                )
             self._val_ranking_setup = (
                 self._prepare_ranking_queries(
                     self.val_data_frame, self.val_ranking_sample_size, "validation", "val_ranking_sample_size"
@@ -2582,6 +2648,7 @@ class SupervisedModelTraining(TorchModelTraining):
             n_catalog_items=len(self._full_catalog_idx()),
             candidate_source=candidate_source,
             seed=self.seed,
+            groups=self._ranking_item_groups(),
         )
         return result.metrics
 
@@ -2787,6 +2854,152 @@ def rerank_context_for_task(
     if seed is not None:
         context.rng = np.random.default_rng(seed)
     return context
+
+
+def run_rerank_grid(
+    task_dir: str,
+    grid: Any,
+    splits: Sequence[str] = ("val", "test"),
+    eval_name: str = "rerank-grid",
+    rerank_depth: int = 100,
+    rerank_block_size: int = 64,
+    select: Optional[str] = None,
+    constraint: str = "",
+    sample_size_eval: Optional[int] = None,
+    batch_size: Optional[int] = None,
+    device: Optional[str] = None,
+    enable_prefilter: bool = False,
+) -> Dict[str, Any]:
+    """Evaluate a grid of reranker configurations with one scoring pass per split.
+
+    The model scores each split's ranking queries **once**; every configuration
+    then re-ranks the same top ``rerank_depth`` candidates with a fresh reranker
+    (stateful ones replay the same stream independently). The identity
+    configuration is always evaluated first, as the reference. Writes, under
+    ``eval/<eval_name>/rerank/``:
+
+    - ``<split>/<config>/metrics.json`` and ``per_query.parquet`` (for ``mars-rec compare``);
+    - ``summary.csv``: one row per split and configuration, every ranking and group metric;
+    - ``selection.csv`` with ``select``: per family, the configuration chosen on the
+      validation split (best ``select`` objective among the configurations satisfying
+      ``constraint``) and its values on every split.
+
+    Args:
+        task_dir: Full path to the trained run.
+        grid: A grid file path, a grid mapping (:func:`mars_rec.reranking.expand_reranker_grid`)
+            or a list of :class:`~mars_rec.reranking.RerankConfig`.
+        splits: ``"val"`` and / or ``"test"``.
+        eval_name: The ``eval/<eval_name>/`` directory.
+        rerank_depth: Model candidates handed to the rerankers per query.
+        rerank_block_size: Queries per block for batch rerankers.
+        select: Objective ``"<metric>[:min|max]"`` (e.g. ``"ndcg@10:max"``) for the selection on validation.
+        constraint: Clauses ``"<metric><op><value>,..."`` the selection must satisfy (:mod:`mars_rec.selection`).
+        sample_size_eval: Override the maximum number of queries per split.
+        batch_size: Override the batch size.
+        device: Override the device.
+        enable_prefilter: Rank the project's ``CandidateProvider`` pool instead of the full catalogue.
+
+    Returns:
+        ``{"summary": DataFrame, "selection": DataFrame or None, "output_dir": str}``.
+    """
+    from mars_rec.reranking import RerankConfig, expand_reranker_grid, load_reranker_grid, select_configurations
+
+    if not os.path.isdir(task_dir):
+        raise FileNotFoundError(f"Task directory not found: {task_dir}")
+    if isinstance(grid, str):
+        configs = load_reranker_grid(grid)
+    elif isinstance(grid, Mapping):
+        configs = expand_reranker_grid(grid)
+    else:
+        configs = list(grid)
+        if not all(isinstance(c, RerankConfig) for c in configs):
+            raise TypeError("grid must be a file path, a mapping or a list of RerankConfig")
+    splits = list(dict.fromkeys(splits))
+    if not splits or set(splits) - {"val", "test"}:
+        raise ValueError(f"splits must be 'val' and / or 'test', got {splits}")
+    if select and "val" not in splits:
+        raise ValueError("selecting a configuration needs the validation split: splits=('val', 'test')")
+    validate_eval_name(eval_name)
+    if eval_name == DEFAULT_EVAL_NAME:
+        raise ValueError(f"the evaluation name {DEFAULT_EVAL_NAME!r} holds the model's own metrics")
+
+    params = get_params(task_dir)
+    for key, value in (("sample_size_eval", sample_size_eval), ("batch_size", batch_size), ("device", device)):
+        if value is not None:
+            params[key] = value
+    task = SupervisedModelTraining(**params)
+    task._source_task_dir = task_dir
+    task._enable_prefilter = bool(enable_prefilter)
+    root = os.path.join(get_eval_dir(task_dir, eval_name), "rerank")
+    cfg = task.project_config
+    rev_items = task.reverse_index_mapping[cfg.item_column.name]
+    rev_users = task.reverse_index_mapping[cfg.user_column.name]
+    groups = task._ranking_item_groups()
+
+    rows: List[Dict[str, Any]] = []
+    for split in splits:
+        if split == "val":
+            frame, history = task.val_data_frame, task._ranking_history(include_validation=False)
+        else:
+            frame, history = task.test_data_frame, task._ranking_history()
+        if len(frame) == 0:
+            raise ValueError(f"the run has no {split} split to evaluate the grid on")
+        banner(f"Reranker grid — {split} ({len(configs)} configurations)", logger=logger)
+        queries, query_rows, provider, source = task._prepare_ranking_queries(
+            frame, task.sample_size_eval, split, "sample_size_eval"
+        )
+        scores, candidates = task._score_ranking_queries(query_rows, provider)  # once per split
+        timestamps = task._ranking_timestamps(frame, queries)
+        for config in configs:
+            reranker = config.build()
+            result = evaluate_rankings(
+                queries,
+                scores,
+                candidates,
+                ks=DEFAULT_KS,
+                history=history,
+                n_catalog_items=len(task._full_catalog_idx()),
+                candidate_source=source,
+                seed=task.seed,
+                reranker=reranker,
+                rerank_context=task._rerank_context(reranker),
+                rerank_depth=rerank_depth,
+                rerank_block_size=rerank_block_size,
+                timestamps=timestamps,
+                groups=groups,
+            )
+            out_dir = os.path.join(root, split, config.name)
+            task._eval_output_dir = out_dir
+            task._save_eval_results(
+                {
+                    "ranking_metrics": result.metrics,
+                    "ranking_baseline": result.baseline_metrics,
+                    "ranking_protocol": result.protocol,
+                    "rerank_config": {"name": config.name, "family": config.family, "split": split},
+                }
+            )
+            task._save_per_query_metrics(result, rev_users, rev_items)
+            rows.append(
+                {
+                    "split": split,
+                    "config": config.name,
+                    "family": config.family,
+                    "reranker": config.reranker,
+                    "params": json.dumps(config.params, sort_keys=True, default=str),
+                    **result.metrics,
+                }
+            )
+            logger.info("  %-40s ndcg@10=%.4f", config.name, result.metrics.get("ndcg@10", float("nan")))
+
+    summary = pd.DataFrame(rows)
+    os.makedirs(root, exist_ok=True)
+    summary.to_csv(os.path.join(root, "summary.csv"), index=False)
+    selection = None
+    if select:
+        selection = select_configurations(summary, select, constraint, select_on="val")
+        selection.to_csv(os.path.join(root, "selection.csv"), index=False)
+    logger.info("Reranker grid → %s", root)
+    return {"summary": summary, "selection": selection, "output_dir": root}
 
 
 def run_evaluate(
