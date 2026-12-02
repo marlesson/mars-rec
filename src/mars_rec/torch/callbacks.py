@@ -83,6 +83,64 @@ class NegativeSamplerEpochCallback(pl.Callback):
                 setter(trainer.current_epoch)
 
 
+class NegativeSamplerFeedbackCallback(pl.Callback):
+    """Send every training step's per-row losses to a negative sampler that adapts to them.
+
+    For samplers with ``wants_feedback`` (``GroupFairNegativeSampler``): turns
+    on :attr:`RecommenderLightningModule.keep_per_row_loss` at train start, and
+    after each training step calls ``dataset.observe(item_idx, per_row_loss,
+    is_negative)`` with the batch's item column, the per-row losses and
+    ``label <= 0``. Losses without per-row values (pairwise / listwise) send
+    nothing; a warning says so once.
+
+    The sampler state lives in the main process, so the training loader must
+    not use worker processes (they would sample from copies that never see the
+    feedback); :meth:`on_train_start` refuses ``num_workers > 0``.
+    """
+
+    def __init__(self) -> None:
+        self._warned = False
+
+    @staticmethod
+    def _datasets(trainer: pl.Trainer):
+        dataloader = trainer.train_dataloader
+        for dl in dataloader if isinstance(dataloader, (list, tuple)) else [dataloader]:
+            ds = getattr(dl, "dataset", None)
+            if ds is not None and getattr(ds, "wants_feedback", False):
+                yield dl, ds
+
+    def on_train_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
+        for dl, _ in self._datasets(trainer):
+            if getattr(dl, "num_workers", 0) > 0:
+                raise ValueError(
+                    "The negative sampler adapts to the training loss (wants_feedback), which needs the "
+                    f"sampler in the main process, but the training loader has num_workers={dl.num_workers}. "
+                    "Set generator_workers=0."
+                )
+        pl_module.keep_per_row_loss = True
+
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx) -> None:
+        per_row = getattr(pl_module, "last_per_row_loss", None)
+        if per_row is None:
+            if not self._warned:
+                self._warned = True
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    "The negative sampler wants per-row training losses, but this loss gives none: no feedback"
+                )
+            return
+        inputs, targets = batch
+        target = targets[0] if isinstance(targets, (list, tuple)) else targets
+        for _, ds in self._datasets(trainer):
+            items = inputs[ds._item_input_index] if isinstance(inputs, (list, tuple)) else inputs
+            ds.observe(
+                items.detach().cpu().numpy(),
+                per_row.cpu().numpy(),
+                (target.detach().reshape(-1) <= 0).cpu().numpy(),
+            )
+
+
 class LastEpochCheckpoint(ModelCheckpoint):
     """Keeps ``last.ckpt`` (the latest finished epoch) and reports every new save.
 

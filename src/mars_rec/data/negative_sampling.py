@@ -193,6 +193,28 @@ def _item_frequencies(
     return freq
 
 
+def _score_slot_candidates(dataset: Any, model: Any, device: str, cand_items: np.ndarray, slot_input: List[Any]):
+    """``[slots, K]`` model scores of each slot's ``K`` candidate items, in the slot's context.
+
+    Every slot's input row is repeated ``K`` times with the item replaced by a
+    candidate, whose metadata and candidate features are looked up again.
+    """
+    import torch as _torch
+
+    n_slots, K = cand_items.shape
+    tiled = [np.repeat(col, K, axis=0) if isinstance(col, np.ndarray) and col.ndim >= 1 else col for col in slot_input]
+    flat_cand = cand_items.reshape(-1)
+    tiled[dataset._item_input_index] = flat_cand
+    dataset._relookup_metadata(tiled, flat_cand)
+    tiled = dataset._apply_candidate_features(tuple(tiled), flat_cand)
+    with _torch.no_grad():
+        inputs = [_torch.as_tensor(t).to(device) if isinstance(t, np.ndarray) else t for t in tiled]
+        s = model(*inputs)
+        if s.dim() > 1:
+            s = s.squeeze(-1)
+        return s.detach().float().cpu().numpy().reshape(n_slots, K)
+
+
 def _load_neighbors(
     neighbors_path: str, index_mapping: Dict[str, Dict[Any, int]], item_column: str, max_item_idx: int, top_k: int
 ) -> Tuple[List[np.ndarray], int, int]:
@@ -237,10 +259,14 @@ class NegativeSampler:
       the training loop injects it with :meth:`set_model` (DNS).
     - ``random_context``: negatives reuse randomly drawn interaction rows as
       context. ``False`` maps negative slot ``i`` to row ``i mod n`` instead.
+    - ``wants_feedback``: the sampler adapts to the training loss, so the
+      training loop calls :meth:`observe` after every training step
+      (:class:`~mars_rec.torch.callbacks.NegativeSamplerFeedbackCallback`).
     """
 
     needs_model: bool = False
     random_context: bool = True
+    wants_feedback: bool = False
 
     def bind(self, dataset: Any, data_frame: pd.DataFrame) -> None:
         """Attach to ``dataset`` and read what the sampler needs from ``data_frame``."""
@@ -269,8 +295,23 @@ class NegativeSampler:
     def set_epoch(self, epoch: int) -> None:
         """Called at the start of every training epoch."""
 
+    def required_columns(self) -> List[str]:
+        """Columns of the split files the sampler reads, beyond the ``ProjectConfig`` ones.
+
+        Training reads them into the interactions it passes to :meth:`setup`.
+        """
+        return []
+
     def set_model(self, model: Any, device: str = "cpu") -> None:
         """Called with the live model when :attr:`needs_model` is set."""
+
+    def observe(self, item_idx: np.ndarray, per_row_loss: np.ndarray, is_negative: np.ndarray) -> None:
+        """Training feedback, called after every training step when :attr:`wants_feedback` is set.
+
+        :param item_idx: Item index of every row of the batch.
+        :param per_row_loss: The training loss of every row (before the mean).
+        :param is_negative: Whether each row is a negative (label ``<= 0``).
+        """
 
 
 # =============================================================================
@@ -668,24 +709,8 @@ class DynamicNegativeSampler(NegativeSampler):
 
     def _best_candidates(self, rows: List[int], originals: np.ndarray, slot_input: List[Any]) -> np.ndarray:
         """Draw K candidates per slot, score them with the model, keep the argmax."""
-        import torch as _torch
-
-        ds = self.dataset
-        K = self._candidates_per_slot
-        cand_items = self._draw_candidates(rows, originals, K=K)
-        tiled = [
-            np.repeat(col, K, axis=0) if isinstance(col, np.ndarray) and col.ndim >= 1 else col for col in slot_input
-        ]
-        flat_cand = cand_items.reshape(-1)
-        tiled[ds._item_input_index] = flat_cand
-        ds._relookup_metadata(tiled, flat_cand)
-        tiled = ds._apply_candidate_features(tuple(tiled), flat_cand)
-        with _torch.no_grad():
-            inputs = [_torch.as_tensor(t).to(self._device) if isinstance(t, np.ndarray) else t for t in tiled]
-            s = self._model(*inputs)
-            if s.dim() > 1:
-                s = s.squeeze(-1)
-            scores = s.detach().cpu().numpy().reshape(len(originals), K)
+        cand_items = self._draw_candidates(rows, originals, K=self._candidates_per_slot)
+        scores = _score_slot_candidates(self.dataset, self._model, self._device, cand_items, slot_input)
         return cand_items[np.arange(len(originals)), scores.argmax(axis=1)]
 
     def _dns_active(self) -> bool:
@@ -928,6 +953,7 @@ class MixtureNegativeSampler(NegativeSampler):
         self.components = [s for s, _ in components]
         self.weights = weights / weights.sum()
         self.needs_model = any(s.needs_model for s in self.components)
+        self.wants_feedback = any(s.wants_feedback for s in self.components)
 
     def bind(self, dataset, data_frame):
         self.dataset = dataset
@@ -942,6 +968,14 @@ class MixtureNegativeSampler(NegativeSampler):
         for component in self.components:
             component.set_model(model, device)
 
+    def required_columns(self):
+        return list(dict.fromkeys(c for component in self.components for c in component.required_columns()))
+
+    def observe(self, item_idx, per_row_loss, is_negative):
+        for component in self.components:
+            if component.wants_feedback:
+                component.observe(item_idx, per_row_loss, is_negative)
+
     def sample(self, context_rows, original_items, negative_input):
         choice = np.random.choice(len(self.components), size=len(original_items), p=self.weights)
         new_items = np.empty(len(original_items), dtype=np.int64)
@@ -952,6 +986,165 @@ class MixtureNegativeSampler(NegativeSampler):
             slot_input = [col[idx] if isinstance(col, np.ndarray) and col.ndim >= 1 else col for col in negative_input]
             new_items[idx] = component.sample([context_rows[i] for i in idx], original_items[idx], slot_input)
         return new_items
+
+
+class GroupFairNegativeSampler(NegativeSampler):
+    """Group-fair adaptive negative sampling (FairNeg; Chen et al., WWW 2023).
+
+    Items belong to groups (``group_column``, one value per item). The sampler
+    keeps a distribution ``p`` over the groups and adapts it from the training
+    feedback: groups whose positive interactions have a higher training loss
+    (the model serves them worse) are sampled **less** often as negatives, so
+    the model is pushed down on them less. Every ``update_every`` steps::
+
+        L_g  = moving average of the loss of group g's positive rows   (momentum gamma)
+        v    = gamma * v + alpha * (L - mean(L))
+        p    = normalise(max(p - v, min_prob))
+
+    Each negative slot draws a corpus of ``corpus_size`` uniform candidates
+    (never the slot's positive nor a reserved index) and picks one with::
+
+        P(i) = beta * fair(i) + (1 - beta) * hard(i)
+        fair(i) ∝ p_{g(i)} / (|g(i)| + 1)                      over the corpus
+        hard(i) = softmax(score(context, i) / temperature)     over the corpus
+
+    The hard part scores the corpus with the live model, like
+    :class:`DynamicNegativeSampler`. Until the model is injected (or with
+    ``beta=1``) only the fair part is used. Items without a group share one
+    extra group. Compose it with others through :class:`MixtureNegativeSampler`.
+
+    It needs the training feedback in the main process: train with
+    ``generator_workers=0`` (data-loader workers hold copies of the sampler).
+
+    :param group_column: Column of the interactions holding each item's group.
+    :param beta: Weight of the fair distribution (1 = fair only, 0 = hard only).
+    :param alpha: Step size of the group-distribution update.
+    :param gamma: Momentum of the loss average and of the update.
+    :param corpus_size: Candidates drawn per slot.
+    :param update_every: Training steps between updates of ``p``.
+    :param temperature: Softmax temperature of the hard part.
+    :param min_prob: Floor of every group's probability (no group is ever excluded).
+    """
+
+    wants_feedback = True
+
+    def __init__(
+        self,
+        group_column: str,
+        beta: float = 0.5,
+        alpha: float = 0.1,
+        gamma: float = 0.9,
+        corpus_size: int = 16,
+        update_every: int = 1,
+        temperature: float = 1.0,
+        min_prob: float = 1e-3,
+    ) -> None:
+        if not 0.0 <= beta <= 1.0:
+            raise ValueError(f"beta must be in [0, 1], got {beta}")
+        if corpus_size < 1 or update_every < 1 or temperature <= 0:
+            raise ValueError("corpus_size and update_every must be >= 1 and temperature > 0")
+        self.group_column = group_column
+        self.beta = float(beta)
+        self.alpha = float(alpha)
+        self.gamma = float(gamma)
+        self.corpus_size = int(corpus_size)
+        self.update_every = int(update_every)
+        self.temperature = float(temperature)
+        self.min_prob = float(min_prob)
+        self.needs_model = self.beta < 1.0
+
+    def setup(self, data_frame):
+        if self.group_column not in data_frame.columns:
+            raise ValueError(
+                f"GroupFairNegativeSampler: group_column={self.group_column!r} is not a column of the "
+                f"interactions; columns: {list(data_frame.columns)}"
+            )
+        item_column = self.dataset._project_config.item_column.name
+        max_item = int(self.dataset._max_item_idx)
+        firsts = data_frame.groupby(item_column)[self.group_column].first()
+        labels = sorted({str(v) for v in firsts.dropna()})
+        position = {label: g for g, label in enumerate(labels)}
+        none_group = len(labels)
+        self.group_labels = labels + ["<none>"]
+        self.item_group = np.full(max_item + 1, none_group, dtype=np.int64)
+        for item, value in firsts.items():
+            if 0 <= int(item) <= max_item:
+                self.item_group[int(item)] = none_group if pd.isna(value) else position[str(value)]
+        n_groups = len(self.group_labels)
+        pool = self.dataset._negative_item_pool
+        self.group_sizes = np.bincount(self.item_group[pool], minlength=n_groups).astype(np.float64)
+        self.group_probs = np.where(self.group_sizes > 0, 1.0, 0.0)
+        self.group_probs /= self.group_probs.sum()
+        self.group_loss = np.zeros(n_groups)
+        self._loss_seen = np.zeros(n_groups, dtype=bool)
+        self._velocity = np.zeros(n_groups)
+        self._steps = 0
+        self._model = None
+        self._device = "cpu"
+
+    def set_model(self, model, device: str = "cpu") -> None:
+        self._model = model
+        self._device = device
+
+    def required_columns(self):
+        return [self.group_column]
+
+    def observe(self, item_idx, per_row_loss, is_negative):
+        item_idx = np.asarray(item_idx, dtype=np.int64).reshape(-1)
+        loss = np.asarray(per_row_loss, dtype=np.float64).reshape(-1)
+        positive = ~np.asarray(is_negative, dtype=bool).reshape(-1)
+        inside = positive & (item_idx >= 0) & (item_idx < len(self.item_group)) & np.isfinite(loss)
+        groups = self.item_group[item_idx[inside]]
+        n_groups = len(self.group_labels)
+        counts = np.bincount(groups, minlength=n_groups)
+        observed = counts > 0
+        if observed.any():
+            batch_loss = np.bincount(groups, weights=loss[inside], minlength=n_groups)[observed] / counts[observed]
+            first = observed & ~self._loss_seen
+            again = observed & self._loss_seen
+            self.group_loss[first] = batch_loss[first[observed]]
+            self.group_loss[again] = (
+                self.gamma * self.group_loss[again] + (1 - self.gamma) * batch_loss[again[observed]]
+            )
+            self._loss_seen |= observed
+        self._steps += 1
+        if self._steps % self.update_every == 0:
+            self._update_group_probs()
+
+    def _update_group_probs(self) -> None:
+        """Move probability away from the groups with the highest training loss."""
+        active = self._loss_seen & (self.group_sizes > 0)
+        if active.sum() < 2:
+            return
+        gradient = np.zeros_like(self.group_loss)
+        gradient[active] = self.group_loss[active] - self.group_loss[active].mean()
+        self._velocity = self.gamma * self._velocity + self.alpha * gradient
+        probs = np.where(self.group_sizes > 0, np.maximum(self.group_probs - self._velocity, self.min_prob), 0.0)
+        self.group_probs = probs / probs.sum()
+
+    def item_fair_weight(self, items: np.ndarray) -> np.ndarray:
+        """Fair sampling weight ``p_g / (|g| + 1)`` of each item."""
+        groups = self.item_group[np.clip(items, 0, len(self.item_group) - 1)]
+        return self.group_probs[groups] / (self.group_sizes[groups] + 1.0)
+
+    def sample(self, context_rows, original_items, negative_input):
+        n_slots, K = len(original_items), self.corpus_size
+        ds = self.dataset
+        excludes = np.repeat(np.asarray(original_items, dtype=np.int64), K)
+        corpus = ds._random_negatives(excludes).reshape(n_slots, K)
+        fair = self.item_fair_weight(corpus)
+        fair_sum = fair.sum(axis=1, keepdims=True)
+        fair = np.divide(fair, fair_sum, out=np.full_like(fair, 1.0 / K), where=fair_sum > 0)
+        probs = fair
+        if self._model is not None and self.beta < 1.0:
+            scores = _score_slot_candidates(ds, self._model, self._device, corpus, negative_input) / self.temperature
+            hard = np.exp(scores - scores.max(axis=1, keepdims=True))
+            hard /= hard.sum(axis=1, keepdims=True)
+            probs = self.beta * fair + (1.0 - self.beta) * hard
+        cumulative = np.cumsum(probs, axis=1)
+        draws = np.random.random_sample(n_slots)[:, None] * cumulative[:, -1:]
+        picks = np.minimum((cumulative < draws).sum(axis=1), K - 1)
+        return corpus[np.arange(n_slots), picks]
 
 
 __all__ = [
@@ -969,4 +1162,5 @@ __all__ = [
     "MixedDynamicUniformNegativeSampler",
     "MixedHardNegativeSampler",
     "MixtureNegativeSampler",
+    "GroupFairNegativeSampler",
 ]

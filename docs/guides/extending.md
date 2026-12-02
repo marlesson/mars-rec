@@ -70,7 +70,10 @@ Then use `dataset_class=InteractionsWithNegativeSamplingDataset` with
 `MixtureNegativeSampler`. The dataset handles the rest: context rows, metadata and candidate-feature
 lookup for the new items, labels and the epoch length. `self.dataset` exposes helpers such as
 `_random_negative(s)`, `_negative_item_pool` and `_restrict_to_pool`. Set `needs_model = True` to
-receive the live model in `set_model`, and implement `set_epoch` to follow the epochs. Draw random
+receive the live model in `set_model`, and implement `set_epoch` to follow the epochs. Set
+`wants_feedback = True` to receive each training step's per-row losses in `observe(item_idx,
+per_row_loss, is_negative)` (point-wise losses, `generator_workers=0`), and list any extra column of
+the split files the sampler reads in `required_columns()`. Draw random
 numbers with `np.random` / `random`, which training seeds, so runs stay reproducible.
 
 ## Adding a dataset class

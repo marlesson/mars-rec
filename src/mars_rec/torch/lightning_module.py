@@ -43,6 +43,10 @@ _LOGIT_LOSSES = {
 }
 
 
+# Point-wise losses: one loss value per row with ``reduction="none"``.
+_PER_ROW_LOSSES = {"bce", "bce_logits", "bce_logits_smooth", "mse", "focal_loss", "implicit_feedback_bce"}
+
+
 def has_own_loss(module: nn.Module) -> bool:
     """Whether ``module`` computes its own loss through the ``compute_loss(inputs, targets)`` hook."""
     return callable(getattr(module, "compute_loss", None))
@@ -81,9 +85,14 @@ class RecommenderLightningModule(pl.LightningModule):
         # When loss is logit-based (BCEWithLogits/Focal), metrics that expect
         # probabilities ([0,1]) need sigmoid applied to preds first.
         self._sigmoid_for_metrics = loss_name in _LOGIT_LOSSES
+        self._loss_name = loss_name
         # Lightning-ready scheduler dict (``{"scheduler": ..., "monitor": ...,
         # "interval": ...}``) or ``None`` for legacy "no scheduler".
         self._lr_scheduler_config = lr_scheduler_config
+        # Set by NegativeSamplerFeedbackCallback: keep the training loss of every row of the
+        # last batch (``last_per_row_loss``), computed once with ``reduction="none"``.
+        self.keep_per_row_loss = False
+        self.last_per_row_loss: Optional[torch.Tensor] = None
         self._own_loss = has_own_loss(module)
         # ``dummy`` passes forward()'s output through as the loss; in eval() mode that is a score.
         self._log_val_loss = self._own_loss or loss_name != "dummy"
@@ -142,7 +151,10 @@ class RecommenderLightningModule(pl.LightningModule):
                 preds = self.module(*inputs)
             else:
                 preds = self.module(inputs)
-            loss = self.loss_fn(preds, loss_target)
+            if stage == "train" and self.keep_per_row_loss:
+                loss = self._loss_keeping_rows(preds, loss_target)
+            else:
+                loss = self.loss_fn(preds, loss_target)
 
         # ---- Optional auxiliary loss hook (e.g. InfoNCE alignment) ----
         # The wrapped module can opt-in by exposing both:
@@ -187,6 +199,30 @@ class RecommenderLightningModule(pl.LightningModule):
                     self.log(log_name, val, prog_bar=True, on_step=False, on_epoch=True)
 
         return loss
+
+    def _loss_keeping_rows(self, preds, target) -> torch.Tensor:
+        """The configured loss, keeping its per-row values in :attr:`last_per_row_loss`.
+
+        Computes the loss once with ``reduction="none"`` and reduces it the way
+        the loss would (mean / sum). Only point-wise losses (:data:`_PER_ROW_LOSSES`)
+        have per-row values; the others (pairwise / listwise / custom) are computed
+        normally and leave ``last_per_row_loss`` as ``None``.
+        """
+        reduction = getattr(self.loss_fn, "reduction", None)
+        self.last_per_row_loss = None
+        if reduction not in ("mean", "sum") or self._loss_name not in _PER_ROW_LOSSES:
+            return self.loss_fn(preds, target)
+        self.loss_fn.reduction = "none"
+        try:
+            per_row = self.loss_fn(preds, target)
+        finally:
+            self.loss_fn.reduction = reduction
+        if per_row.dim() == 0 or per_row.shape[0] != target.shape[0]:
+            return per_row.mean() if reduction == "mean" else per_row.sum()
+        if per_row.dim() > 1:
+            per_row = per_row.reshape(per_row.shape[0], -1).mean(dim=1)
+        self.last_per_row_loss = per_row.detach()
+        return per_row.mean() if reduction == "mean" else per_row.sum()
 
     _step_logged = False
 
