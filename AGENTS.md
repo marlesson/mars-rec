@@ -56,7 +56,7 @@ src/mars_rec/          # Framework source code (the only installable package)
     dataset.py              # PyTorch Datasets: InteractionsDataset, InteractionsWithNegativeSamplingDataset (the shared negative loop) + one shortcut class per sampler
     negative_sampling.py    # NegativeSampler strategies (uniform, popularity, DNS, FairNeg, ..., MixtureNegativeSampler): only *which item* fills a negative slot. Hooks: set_model (DNS), set_epoch, observe (training feedback, `wants_feedback`), required_columns
     candidate_features.py   # Per-candidate feature rewrite (lookup + hook), shared by samplers/eval/inference
-    task.py                 # BasePrepareDataFrames — Luigi task for train/val/test split
+    task.py                 # BasePrepareDataFrames — Luigi task for train/val/test split (split_strategy: global / column / per_user_ratio / per_user_time / date)
     utils.py                # DownloadDataset helper
   model/
     abstract.py             # RecommenderModule — base class for ALL models
@@ -296,7 +296,10 @@ Luigi hashes all significant parameters, defaults included. To avoid that, add i
 `TorchModelTraining._ID_NEUTRAL_AT_DEFAULT` (a class attribute: project subclasses that add parameters extend it the same way). `TorchModelTraining.to_str_params` then leaves it out
 of the task id while it is at its default, so old runs keep their id and only non-default values create
 new runs. `tests/test_training_flags.py` pins task ids from 0.2.0. A parameter that does not change the
-trained model (like `resume`) uses `significant=False` instead.
+trained model (like `resume`) uses `significant=False` instead. `BasePrepareDataFrames` has its own `_ID_NEUTRAL_AT_DEFAULT` (the split-strategy
+parameters); both use `utils/task_params.py::drop_id_neutral_defaults`. The training task forwards a
+split parameter to the data task only when it differs from its default, so the data task id (and the
+split CSV names) of existing configurations do not change either.
 
 ### Adding a new optimizer
 

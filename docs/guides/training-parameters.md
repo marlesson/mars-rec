@@ -167,6 +167,11 @@ directory. The run is mirrored to `<uri>/<task_id>/` after every epoch, restored
 | `val_size` | `0.2` | Fraction of the remaining rows used for validation |
 | `dataset_split_method` | `time` | `time`, `holdout`, `column`, `k_fold` (see [Pipeline](../concepts/pipeline.md#2-data-preparation)) |
 | `n_splits` / `split_index` | `5` / `0` | K-fold configuration |
+| `split_strategy` | `global` | `global`, `column`, `per_user_ratio`, `per_user_time` or `date` (see [Split strategies](../concepts/pipeline.md#split-strategies)). The parameters below only apply to their strategy and are not part of the `task_id` at their defaults |
+| `split_column` / `split_values` | `split` / `{"train": "train", "val": "val", "test": "test"}` | `column`: the column holding each row's split and the value(s) of each split |
+| `split_seed` / `min_user_interactions` | `-1` / `3` | `per_user_ratio`: shuffle seed (`-1` uses `seed`); users with fewer rows stay in train (also `per_user_time`) |
+| `n_test_per_user` / `n_val_per_user` | `1` / `1` | `per_user_time`: last rows of each user for test / validation |
+| `val_start` / `test_start` | `""` | `date`: boundaries (numbers or ISO dates) on `timestamp_property` |
 | `negative_proportion` | `0.0` | Negatives sampled per positive by the dataset class |
 | `sampling_strategy` | `none` | `none`, `oversample` (add rows drawn with replacement until classes reach the majority size), `undersample` (keep a random subset down to the minority size) |
 | `balance_fields` | `[]` | Columns to balance on (defaults to `ProjectConfig.default_balance_fields`) |
