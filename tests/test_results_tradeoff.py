@@ -247,3 +247,136 @@ def test_sweep_filter_applies_to_the_tradeoff_report(results_dir, tmp_path, monk
     assert res.exit_code == 0, res.output
     chosen = res.output.split("Chosen runs:")[1]
     assert "Fair2" in chosen and "Fair1" not in chosen and "MMR" not in res.output
+
+
+# ---------------------------------------------------------------------------
+# Reranker-grid configurations as candidates (issue #80)
+# ---------------------------------------------------------------------------
+
+
+def _write_grid(run_dir: Path, name: str, configs):
+    """``eval/<name>/rerank/summary.csv``: configs = [(config, family, (val ndcg, val tv), (test ndcg, test tv))]."""
+    rows = []
+    for config, family, val, test in configs:
+        for split, (ndcg, tv) in (("val", val), ("test", test)):
+            rows.append({"split": split, "config": config, "family": family, "ndcg@10": ndcg, "exposure_tv@10": tv})
+    folder = run_dir / "eval" / name / "rerank"
+    folder.mkdir(parents=True)
+    pd.DataFrame(rows).to_csv(folder / "summary.csv", index=False)
+
+
+GRID = [
+    ("identity", "identity", (0.32, 0.25), (0.30, 0.26)),
+    ("fair__strength=1", "fair", (0.31, 0.12), (0.29, 0.11)),
+    ("fair__strength=3", "fair", (0.30, 0.06), (0.28, 0.07)),
+    ("fair__strength=10", "fair", (0.27, 0.02), (0.27, 0.03)),
+]
+
+
+class TestGridCandidates:
+    def test_grid_rows(self):
+        from mars_rec.tradeoff import grid_rows
+
+        frame = pd.DataFrame(
+            [
+                {"split": s, "config": c, "family": f, "ndcg@10": v[0] if s == "val" else t[0]}
+                for c, f, v, t in GRID
+                for s in ("val", "test")
+            ]
+        )
+        rows = grid_rows(frame, ["ndcg@10", "exposure_tv@10"], "Base", "Base", "cfg", "g")
+        assert [r["task_id"] for r in rows] == [
+            "Base/g/fair__strength=1",
+            "Base/g/fair__strength=3",
+            "Base/g/fair__strength=10",
+        ]
+        assert rows[0]["group"] == "Base/fair" and rows[0]["_config"] == "cfg|g|fair__strength=1"
+        assert rows[0]["val:ndcg@10"] == 0.31 and rows[0]["test:ndcg@10"] == 0.29
+        assert math.isnan(rows[0]["val:exposure_tv@10"])  # metric absent from the grid
+        assert len(grid_rows(frame, ["ndcg@10"], "Base", "Base", "cfg", "g", include_identity=True)) == 4
+
+    def test_budget_selects_per_family_on_val_next_to_trained_runs(self, results_dir):
+        _write_grid(results_dir / "Base", "rerank-grid", GRID)
+        res = _results("--budget", "exposure_tv@10<=0.1,0.05", "--include-rerank-grids")
+        assert res.exit_code == 0, res.output
+        assert "3 reranker-grid configuration(s) included" in res.output
+        table = res.output.split("Chosen runs:")[0]
+        line = next(line for line in table.splitlines() if line.startswith("Base/fair"))
+        # <=0.1: best val ndcg among val tv <= 0.1 is strength=3 (0.30) -> test 0.28 (tv 0.07)
+        # <=0.05: only strength=10 -> test 0.27 (tv 0.03)
+        assert "0.2800 (exposure_tv@10 0.0700)" in line and "0.2700 (exposure_tv@10 0.0300)" in line
+        chosen = res.output.split("Chosen runs:")[1]
+        assert "Base/rerank-grid/fair__strength=3" in chosen and "Fair1" in chosen
+        assert "identity" not in res.output  # the identity configuration is the run itself
+
+    def test_named_grid_and_missing_grid(self, results_dir):
+        _write_grid(results_dir / "Base", "g1", GRID)
+        _write_grid(results_dir / "Mmr", "g2", [("mmr__lambda_=0.5", "mmr", (0.30, 0.04), (0.29, 0.05))])
+        res = _results("--budget", "exposure_tv@10<=0.05", "--include-rerank-grids", "g2")
+        assert res.exit_code == 0, res.output
+        assert "1 reranker-grid configuration(s)" in res.output and "MMR/mmr" in res.output
+        missing = _results("--budget", "exposure_tv@10<=0.05", "--include-rerank-grids", "nope")
+        assert missing.exit_code != 0 and "no reranker grid 'nope'" in missing.output
+        alone = _results("--include-rerank-grids")
+        assert alone.exit_code != 0 and "need --pareto or --budget" in alone.output
+
+    def test_pareto_with_grid_rows(self, results_dir):
+        _write_grid(results_dir / "Base", "rerank-grid", GRID)
+        res = _results("--pareto", "ndcg@10:max,exposure_tv@10:min", "--include-rerank-grids")
+        assert res.exit_code == 0, res.output
+        assert "Base/fair" in res.output and "9 run(s)" in res.output  # 6 trained + 3 grid configurations
+
+    def test_group_seeds_merges_grid_configurations(self, results_dir):
+        _write_run(results_dir, "Base2", "models.Base", {}, 2, (0.33, 0.24), (0.31, 0.25))
+        _write_grid(results_dir / "Base", "rerank-grid", GRID)
+        _write_grid(
+            results_dir / "Base2",
+            "rerank-grid",
+            [("fair__strength=10", "fair", (0.29, 0.02), (0.29, 0.05))],
+        )
+        res = _results("--budget", "exposure_tv@10<=0.05", "--include-rerank-grids", "--group-seeds")
+        assert res.exit_code == 0, res.output
+        # strength=10 over the two seeds: val ndcg (0.27 + 0.29) / 2 = 0.28, test (0.27 + 0.29) / 2
+        assert "0.2800 ± 0.0141 (exposure_tv@10 0.0400 ± 0.0141)" in res.output
+
+
+def test_compare_a_run_with_a_grid_configuration_of_another_run(tmp_path, monkeypatch):
+    rng = np.random.default_rng(0)
+    users = np.repeat([f"u{i}" for i in range(30)], 2)
+    base = rng.uniform(size=len(users))
+
+    def frame(shift):
+        return pd.DataFrame(
+            {
+                "user": users,
+                "query": np.arange(len(users)),
+                "relevant": [f"i{q}" for q in range(len(users))],
+                "ndcg@10": base + shift,
+            }
+        )
+
+    run_eval = tmp_path / "RunA" / "eval" / "test"
+    run_eval.mkdir(parents=True)
+    frame(0.0).to_parquet(run_eval / "per_query.parquet", index=False)
+    grid = tmp_path / "RunB" / "eval" / "g" / "rerank" / "test" / "fair__strength=3"
+    grid.mkdir(parents=True)
+    frame(-0.05).to_parquet(grid / "per_query.parquet", index=False)
+    monkeypatch.setattr(cli_mod, "_get_results_dir", lambda: str(tmp_path))
+
+    res = CliRunner().invoke(
+        cli_mod.cli, ["compare", "--units", "RunA,RunB:g/fair__strength=3", "--n-resamples", "200", "--json"]
+    )
+    assert res.exit_code == 0, res.output
+    (record,) = json.loads(res.output)["results"]
+    assert record["a"] == "RunA" and record["b"] == "RunB:g/fair__strength=3"
+    assert record["difference"] == pytest.approx(-0.05)
+
+    for args, message in (
+        (["--units", "RunA"], "two or more"),
+        (["--units", "RunA,RunB:g/"], "expected"),
+        (["--units", "RunA,RunB:g/x", "--grid", "g"], "drop --grid"),
+        ([], "either --task-ids or --units"),
+        (["--units", "RunA,RunB:g/missing"], "does not exist"),
+    ):
+        bad = CliRunner().invoke(cli_mod.cli, ["compare", *args])
+        assert bad.exit_code != 0 and message in bad.output, (args, bad.output)

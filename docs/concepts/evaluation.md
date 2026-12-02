@@ -366,5 +366,40 @@ Options shared by both reports:
   `mean ± std` over the seeds.
 - The functions are in [`mars_rec.tradeoff`][mars_rec.tradeoff].
 
+**Trained runs and post-processing in one table.** In fairness or diversity studies, the candidates
+are usually a mix of two kinds:
+
+- trained models: one run per trade-off value (regularisers, fair negative sampling, ...);
+- re-rankings of a base model: one configuration per trade-off value, from
+  `mars-rec evaluate --reranker-grid` ([grids](reranking.md#grids-and-validation-based-selection)).
+
+`--include-rerank-grids [NAME]` adds every configuration of the listed runs' grids (or only of the
+grid `NAME`) as a candidate:
+
+```bash
+mars-rec results --budget 'exposure_tv@10<=0.1,0.05' --objective ndcg@10:max --include-rerank-grids
+```
+
+- A configuration is labelled `<run>/<grid>/<config>` and grouped as `<run group>/<grid family>`
+  (for example `NCF/fair`). Each post-processing family therefore gets its own selection on
+  validation, next to the trained groups.
+- Its validation and test values come from the grid's `summary.csv`.
+- The grid's `identity` configuration is the run itself and is not repeated.
+- With `--group-seeds`, the same configuration of runs that differ only in `seed` is averaged.
+- The grid's validation metrics are computed on `sample_size_eval` validation queries, while the
+  runs' come from the kept epoch (`val_ranking_sample_size` queries). Both use the same protocol,
+  but the query samples can differ, and the report says so.
+
+To test a trained run against a grid configuration of another run on the same test queries, use
+`mars-rec compare --units`:
+
+```bash
+mars-rec compare --units <FAIR_RUN>,<BASE_RUN>:rerank-grid/fair__strength=3 --metric ndcg@10
+```
+
+A unit is either a run (`<task_id>`, read from `--eval`) or a grid configuration
+(`<task_id>:<grid>/<config>`, on `--grid-split`). Units evaluated on different queries are
+refused, as for runs.
+
 [sampled]: https://research.google/pubs/on-sampled-metrics-for-item-recommendation/
 [beyond]: https://research.ucc.ie/en/publications/diversity-serendipity-novelty-and-coverage-a-survey-and-empirical/
