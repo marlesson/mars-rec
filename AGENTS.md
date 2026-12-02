@@ -280,7 +280,7 @@ All `list/results` lookups read `output/models/SupervisedModelTraining/results/<
 2. Register it in `METRIC_REGISTRY` (same file) — the registry key is the name used in the `metrics` list
 
 These are per-batch training / validation metrics. Offline top-k ranking metrics (computed after
-training) live in `src/mars_rec/evaluation.py::compute_ranking_metrics`; add them there, with a
+training) live in `src/mars_rec/evaluation.py::compute_ranking_metrics` (item-group exposure fairness: `compute_group_exposure_metrics` + `ItemGroups`, enabled by the ID-neutral `ranking_item_group_column` / `ranking_group_target` / `ranking_group_position_weight` parameters, plotted to `eval/test/plots/group_exposure.png` and kept out of `ranking_metrics.png` via `is_group_metric`); add them there, with a
 hand-computed test in `tests/test_evaluation.py`, and list them in `ranking_metric_names`.
 
 ### Adding a training parameter
