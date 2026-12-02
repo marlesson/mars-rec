@@ -161,6 +161,7 @@ nav:
           - mars_rec.export: reference/api/export.md
           - mars_rec.evaluation: reference/api/evaluation.md
           - mars_rec.selection: reference/api/selection.md
+          - mars_rec.tradeoff: reference/api/tradeoff.md
           - mars_rec.stats: reference/api/stats.md
           - mars_rec.reranking: reference/api/reranking.md
           - mars_rec.filtering: reference/api/filtering.md
