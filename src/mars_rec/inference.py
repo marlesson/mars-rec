@@ -344,6 +344,57 @@ def _mask_indices(logits: torch.Tensor, exclude_indices: Optional[Sequence[int]]
     return logits
 
 
+def _rerank_predictions(
+    reranker: Any,
+    indices: np.ndarray,
+    scores: np.ndarray,
+    k: int,
+    rev_map: Dict[int, Any],
+    df_processed: pd.DataFrame,
+    project_config: Any,
+    task_dir: str,
+    params: Dict[str, Any],
+    seed: Optional[int],
+    index_mapping: Dict[str, Dict[Any, int]],
+) -> List[np.ndarray]:
+    """Re-rank each row's top items (:func:`mars_rec.reranking.rerank_queries`); ``k`` item indices per row."""
+    from mars_rec.reranking import RerankContext, RerankQuery, rerank_queries
+
+    if indices.ndim != 2 or (indices.shape[1] == 1 and len(rev_map) > 1):
+        raise ValueError(
+            "re-ranking needs a model that ranks the catalogue: [batch, n_items] output or encode_query / score_matrix"
+        )
+    columns = list(reranker.required_item_columns())
+    run_seed = int(params.get("seed", 42)) if seed is None else int(seed)
+    if columns:
+        from mars_rec.simulation.training import rerank_context_for_task
+
+        context = rerank_context_for_task(task_dir, reranker, index_mapping, seed=run_seed)
+    else:
+        n_items = int(max(rev_map, default=2)) + 1
+        context = RerankContext(
+            n_items=n_items, rng=np.random.default_rng(run_seed), catalog=np.asarray(sorted(rev_map), dtype=np.int64)
+        )
+    ts_col = getattr(project_config, "timestamp_column_name", None)
+    timestamps: List[Optional[float]] = [None] * len(indices)
+    if ts_col and ts_col in df_processed.columns:
+        values = pd.to_numeric(df_processed[ts_col], errors="coerce")
+        timestamps = [None if pd.isna(v) else float(v) for v in values]
+    queries = []
+    for i, (row_idx, row_scores) in enumerate(zip(indices, scores)):
+        valid = np.isfinite(row_scores) & np.isin(row_idx, list(rev_map))
+        queries.append(
+            RerankQuery(
+                candidates=np.asarray(row_idx[valid], dtype=np.int64),
+                scores=np.asarray(row_scores[valid], dtype=np.float64),
+                timestamp=timestamps[i],
+                index=i,
+            )
+        )
+    served = rerank_queries(reranker, queries, k, context)
+    return [q.candidates[pos] for q, pos in zip(queries, served)]
+
+
 # ---------------------------------------------------------------------------
 # Main orchestrator
 # ---------------------------------------------------------------------------
@@ -357,6 +408,10 @@ def run_inference(
     k: int = 10,
     device: str = "cpu",
     legacy_top10s: bool = True,
+    reranker: Optional[Any] = None,
+    reranker_params: Optional[Dict[str, Any]] = None,
+    rerank_depth: int = 100,
+    seed: Optional[int] = None,
 ) -> dict:
     """End-to-end inference pipeline.
 
@@ -377,6 +432,15 @@ def run_inference(
         legacy_top10s: Also write the list under the deprecated ``top10s`` key
             (the name predates ``k``). It doubles the list in the file and will
             be removed in 0.3.0; read ``top_k`` instead.
+        reranker: A :class:`mars_rec.reranking.Reranker` instance or the dotted
+            path of a subclass. The model's top ``rerank_depth`` items per row are
+            re-ranked and the first ``k`` served. Rows are replayed in timestamp
+            order for stateful rerankers when the data has the project's
+            timestamp column, else in file order. Item attributes the reranker
+            needs are read from the run's split CSVs.
+        reranker_params: Keyword arguments of the reranker class (with a dotted path).
+        rerank_depth: Model items handed to the reranker per row.
+        seed: Seed of the reranker's generator (default: the run's seed).
 
     Returns:
         The result dict that was written.
@@ -421,6 +485,14 @@ def run_inference(
         device,
     )
     output_col = project_config.output_column.name
+    reranker_obj = None
+    if reranker is not None:
+        from mars_rec.reranking import load_reranker
+
+        reranker_obj = load_reranker(reranker, reranker_params)
+    elif reranker_params:
+        raise ValueError("reranker_params needs a reranker")
+    depth = max(k, int(rerank_depth)) if reranker_obj is not None else k
     from mars_rec.model.abstract import has_factorized_scoring
 
     if project_config.item_is_input and has_factorized_scoring(model):
@@ -439,16 +511,30 @@ def run_inference(
             device=device,
             show_progress=False,
         )
-        top_k_indices, top_k_scores = _top_k_of_catalog(scores, catalog, k)
+        top_k_indices, top_k_scores = _top_k_of_catalog(scores, catalog, depth)
     else:
         rev_map = build_reverse_item_mapping(index_mapping, output_col)
         top_k_indices, top_k_scores = predict_top_k(
             model,
             dataset,
             batch_size=batch_size,
-            k=k,
+            k=depth,
             device=device,
             exclude_indices=reserved_logit_indices(rev_map, _n_output_classes(index_mapping, output_col)),
+        )
+    if reranker_obj is not None:
+        top_k_indices = _rerank_predictions(
+            reranker_obj,
+            top_k_indices,
+            top_k_scores,
+            k,
+            rev_map,
+            df_processed,
+            project_config,
+            task_dir,
+            params,
+            seed,
+            index_mapping,
         )
 
     # --- 5. Reverse map ---
@@ -479,6 +565,8 @@ def run_inference(
         "user": original_user_ids,
         "time": round(elapsed, 4),
     }
+    if reranker_obj is not None:
+        result["reranker"] = {**reranker_obj.describe(), "depth": max(k, int(rerank_depth))}
     if legacy_top10s:
         result["top10s"] = top_k
         logger.warning(

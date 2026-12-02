@@ -164,6 +164,24 @@ class TestDispatch:
         for items in result["top_k"]:
             assert len(items) == 7 and len(set(items)) == 7
 
+    def test_predict_reranks_the_catalogue_ranking(self, trained, tmp_path):
+        from mars_rec.inference import run_inference
+
+        task = trained["auto"]
+        data = tmp_path / "rows.csv"
+        pd.read_csv(task.requires().output()[2].path).head(5).to_csv(data, index=False)
+        plain = run_inference(str(task.task_dir), str(data), output_path=str(tmp_path / "p.json"), k=5)
+        same = run_inference(
+            str(task.task_dir),
+            str(data),
+            output_path=str(tmp_path / "i.json"),
+            k=5,
+            reranker="mars_rec.reranking.IdentityReranker",
+            rerank_depth=20,
+        )
+        assert same["top_k"] == plain["top_k"]
+        assert same["reranker"]["depth"] == 20
+
 
 # ---------------------------------------------------------------------------
 # Contract check

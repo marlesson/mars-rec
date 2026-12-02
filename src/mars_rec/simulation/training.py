@@ -2407,6 +2407,19 @@ class SupervisedModelTraining(TorchModelTraining):
             frame, sample_size, split, cap_param
         )
         scores, candidates = self._score_ranking_queries(query_rows, provider, model)
+        reranker = getattr(self, "_reranker", None) if model is None else None
+        rerank_kwargs: Dict[str, Any] = {}
+        if reranker is not None:
+            rerank_kwargs = dict(
+                reranker=reranker,
+                rerank_context=self._rerank_context(reranker),
+                rerank_depth=getattr(self, "_rerank_depth", 100),
+                rerank_block_size=getattr(self, "_rerank_block_size", 64),
+                timestamps=self._ranking_timestamps(frame, queries),
+            )
+            logger.info(
+                "Re-ranking the top %d candidates with %s", rerank_kwargs["rerank_depth"], type(reranker).__name__
+            )
         result = evaluate_rankings(
             queries,
             scores,
@@ -2417,9 +2430,81 @@ class SupervisedModelTraining(TorchModelTraining):
             candidate_source=candidate_source,
             seed=self.seed,
             n_bootstrap=n_bootstrap,
+            **rerank_kwargs,
             groups=self._ranking_item_groups() if split == "test" else None,
         )
         return result, scores
+
+    def _ranking_timestamps(self, frame: pd.DataFrame, queries: Any) -> Optional[List[Optional[float]]]:
+        """Per-query timestamps (``project_config.timestamp_column_name``) when ``frame`` has them."""
+        column = self.project_config.timestamp_column_name
+        if not column or column not in frame.columns:
+            return None
+        values = pd.to_numeric(frame[column].iloc[queries.positions], errors="coerce")
+        if values.isna().all():
+            values = pd.to_datetime(frame[column].iloc[queries.positions], errors="coerce")
+            values = values.astype("int64").where(values.notna())
+        return [None if pd.isna(v) else float(v) for v in values]
+
+    def _item_attributes(self, columns: List[str]) -> Dict[str, np.ndarray]:
+        """``{column: values}`` with ``values[item_idx]`` the item's value, read from the split CSVs.
+
+        The train / validation / test CSVs (and the metadata CSV, when the project
+        has one) are read for the item column plus ``columns``; the last non-null
+        value of an item wins. Items without a value get ``None``. String values
+        that hold a list (``"[0.1, 0.2]"``) are parsed.
+        """
+        import ast
+
+        item_col = self.project_config.item_column.name
+        item_map = self.index_mapping[item_col]
+        n_items = int(max(item_map.values(), default=2)) + 1
+        values = {c: np.full(n_items, None, dtype=object) for c in columns}
+        paths = [self.train_data_frame_path, self.val_data_frame_path, self.test_data_frame_path]
+        if self.metadata_data_frame_path:
+            paths.append(self.metadata_data_frame_path)
+        found = {c: False for c in columns}
+        for path in paths:
+            if not path or not os.path.exists(path):
+                continue
+            header = list(pd.read_csv(path, nrows=0).columns)
+            present = [c for c in columns if c in header]
+            if item_col not in header or not present:
+                continue
+            df = pd.read_csv(path, usecols=[item_col] + present)
+            # .get: indexing a defaultdict mapping would add unseen items to it.
+            idx = np.asarray([int(item_map.get(str(v), 0)) for v in df[item_col]], dtype=np.int64)
+            for c in present:
+                found[c] = True
+                col = df[c]
+                ok = col.notna().to_numpy() & (idx >= 3)
+                parsed = [
+                    ast.literal_eval(v) if isinstance(v, str) and v.lstrip().startswith("[") else v for v in col[ok]
+                ]
+                target = values[c]
+                for i, v in zip(idx[ok], parsed):
+                    target[i] = np.asarray(v, dtype=np.float64) if isinstance(v, (list, tuple)) else v
+        missing = [c for c, ok in found.items() if not ok]
+        if missing:
+            raise ValueError(
+                f"The reranker needs item column(s) {missing}, which none of the split CSVs "
+                f"({', '.join(os.path.basename(p) for p in paths if p)}) has next to {item_col!r}"
+            )
+        return values
+
+    def _rerank_context(self, reranker: Any) -> Any:
+        """The :class:`~mars_rec.reranking.RerankContext` of this run (item attributes, seeded generator)."""
+        from mars_rec.reranking import RerankContext
+
+        columns = list(reranker.required_item_columns())
+        attributes = self._item_attributes(columns) if columns else {}
+        n_items = int(max(self.index_mapping[self.project_config.item_column.name].values(), default=2)) + 1
+        return RerankContext(
+            n_items=n_items,
+            item_attributes=attributes,
+            rng=np.random.default_rng(self.seed),
+            catalog=self._full_catalog_idx(),
+        )
 
     def _validation_ranking_metrics(self, model: nn.Module) -> Dict[str, float]:
         """Ranking metrics of ``model`` on the validation split (per-epoch early stopping / checkpoints).
@@ -2642,6 +2727,19 @@ def _ranking_results(task: "SupervisedModelTraining") -> Dict[str, Any]:
     return results
 
 
+def rerank_context_for_task(
+    task_dir: str, reranker: Any, index_mapping: Dict[str, Dict[Any, int]], seed: Optional[int] = None
+) -> Any:
+    """The :class:`~mars_rec.reranking.RerankContext` of a trained run (item attributes from its split CSVs)."""
+    task = SupervisedModelTraining(**get_params(task_dir))
+    task._source_task_dir = task_dir
+    task._index_mapping = index_mapping
+    context = task._rerank_context(reranker)
+    if seed is not None:
+        context.rng = np.random.default_rng(seed)
+    return context
+
+
 def run_evaluate(
     task_dir: str,
     metrics: Optional[List[str]] = None,
@@ -2654,6 +2752,10 @@ def run_evaluate(
     output_dir: Optional[str] = None,
     enable_prefilter: bool = False,
     eval_name: Optional[str] = None,
+    reranker: Optional[Any] = None,
+    reranker_params: Optional[Dict[str, Any]] = None,
+    rerank_depth: int = 100,
+    rerank_block_size: int = 64,
 ) -> Dict[str, Any]:
     """Re-run post-training evaluation on an already-trained model.
 
@@ -2693,7 +2795,15 @@ def run_evaluate(
             original splits and to the file name of ``data_path`` (without
             extension) for external data. ``"test"`` is reserved for the
             original splits. Only the ``"test"`` evaluation (without
-            ``output_dir``) refreshes ``metadata.json``.
+            ``output_dir``) refreshes ``metadata.json``. With a ``reranker`` it
+            defaults to ``"rerank-<ClassName>"`` (and ``"test"`` is refused), so
+            re-ranked metrics never replace the model's own.
+        reranker: A :class:`mars_rec.reranking.Reranker` instance or the dotted
+            path of a subclass: the ranking evaluation serves its re-ranked lists
+            (see :mod:`mars_rec.reranking`). Needs ranking metrics.
+        reranker_params: Keyword arguments of the reranker class (with a dotted path).
+        rerank_depth: Model candidates handed to the reranker per query.
+        rerank_block_size: Queries per block for batch rerankers.
 
     Returns:
         A dict with ``"val_metrics"``, ``"ranking_metrics"``, and
@@ -2702,6 +2812,27 @@ def run_evaluate(
     if not os.path.isdir(task_dir):
         raise FileNotFoundError(f"Task directory not found: {task_dir}")
 
+    reranker_obj = None
+    if reranker is not None:
+        from mars_rec.reranking import load_reranker
+
+        reranker_obj = load_reranker(reranker, reranker_params)
+        if ranking_metrics is False:
+            raise ValueError("a reranker only changes the ranking evaluation: it needs ranking_metrics")
+        ranking_metrics = True
+        if eval_split == "val":
+            raise ValueError("a reranker re-ranks the test queries: use eval_split='test' (or 'all')")
+        eval_split = "test"  # the validation metrics are point-wise: re-ranking does not change them
+        if eval_name is None:
+            prefix = "rerank-" + type(reranker_obj).__name__
+            eval_name = prefix if data_path is None else f"{prefix}-{os.path.splitext(os.path.basename(data_path))[0]}"
+        if eval_name == DEFAULT_EVAL_NAME and output_dir is None:
+            raise ValueError(
+                f"The evaluation name {DEFAULT_EVAL_NAME!r} holds the model's own metrics; "
+                "pass another eval_name (--name) for a re-ranked evaluation."
+            )
+    elif reranker_params:
+        raise ValueError("reranker_params needs a reranker")
     if eval_name is None:
         eval_name = DEFAULT_EVAL_NAME if data_path is None else os.path.splitext(os.path.basename(data_path))[0]
     validate_eval_name(eval_name)
@@ -2734,6 +2865,9 @@ def run_evaluate(
     # Opt-in candidate prefilter: rank the project's
     # ``candidate_provider_factory`` pool instead of the full catalog.
     task._enable_prefilter = bool(enable_prefilter)
+    task._reranker = reranker_obj
+    task._rerank_depth = int(rerank_depth)
+    task._rerank_block_size = int(rerank_block_size)
 
     # Set output directory for eval artifacts: eval/<eval_name>/ unless overridden.
     effective_output_dir = output_dir or get_eval_dir(task_dir, eval_name)

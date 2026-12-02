@@ -603,6 +603,43 @@ def _group_seeds(df):
     return pd.DataFrame(grouped, dtype=object)  # object dtype keeps the _MeanStd values (float64 drops std)
 
 
+def _parse_reranker_params(ctx, param, value):
+    """``--reranker-params`` JSON → dict."""
+    if value is None:
+        return None
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise click.BadParameter(f"not valid JSON: {exc}", param_hint="--reranker-params")
+    if not isinstance(parsed, dict):
+        raise click.BadParameter("must be a JSON object", param_hint="--reranker-params")
+    return parsed
+
+
+def _reranker_options(fn):
+    """``--reranker`` / ``--reranker-params`` / ``--rerank-depth`` (see :mod:`mars_rec.reranking`)."""
+    fn = click.option(
+        "--rerank-depth",
+        default=100,
+        type=click.IntRange(min=1),
+        show_default=True,
+        help="Model candidates handed to the reranker per query.",
+    )(fn)
+    fn = click.option(
+        "--reranker-params",
+        default=None,
+        callback=_parse_reranker_params,
+        help='Reranker keyword arguments as a JSON object, e.g. \'{"similarity_column": "genre", "lambda_": 0.7}\'.',
+    )(fn)
+    fn = click.option(
+        "--reranker",
+        default=None,
+        help="Dotted path of a mars_rec.reranking.Reranker subclass applied to the model's top candidates "
+        "(e.g. mars_rec.reranking.MMRReranker).",
+    )(fn)
+    return fn
+
+
 def _load_per_query(task_id: str, eval_name: str):
     """``eval/<eval_name>/per_query.parquet`` of a run, as a DataFrame."""
     import pandas as pd
@@ -778,7 +815,10 @@ def compare(task_ids, metrics, eval_name, test_name, n_resamples, level, seed, b
     default=True,
     help="Also write the item lists under the deprecated `top10s` key (removed in 0.3.0). Read `top_k` instead.",
 )
-def predict(model_dir, task_id, data, output, batch_size, top_k, device, legacy_top10s):
+@_reranker_options
+def predict(
+    model_dir, task_id, data, output, batch_size, top_k, device, legacy_top10s, reranker, reranker_params, rerank_depth
+):
     """Run inference on a trained model and produce top-k predictions."""
     import sys
 
@@ -807,6 +847,9 @@ def predict(model_dir, task_id, data, output, batch_size, top_k, device, legacy_
         k=top_k,
         device=device,
         legacy_top10s=legacy_top10s,
+        reranker=reranker,
+        reranker_params=reranker_params,
+        rerank_depth=rerank_depth,
     )
 
 
@@ -915,6 +958,14 @@ def export(model_dir, task_id, fmt, output, data, batch_size, device):
     default=False,
     help="Apply the project's CandidateProvider (eligibility filter) when generating ranking-metrics candidates. Default off: ranking metrics are computed against the legacy random-sample candidate pool. Configs without a provider declared are unaffected.",
 )
+@_reranker_options
+@click.option(
+    "--rerank-block-size",
+    default=64,
+    type=click.IntRange(min=1),
+    show_default=True,
+    help="Queries per block for batch rerankers.",
+)
 def evaluate_cmd(
     model_dir,
     task_id,
@@ -928,6 +979,10 @@ def evaluate_cmd(
     output,
     eval_name,
     prefilter,
+    reranker,
+    reranker_params,
+    rerank_depth,
+    rerank_block_size,
 ):
     """Re-run evaluation on training splits or on a new external dataset.
 
@@ -938,6 +993,11 @@ def evaluate_cmd(
     \b
     Flow 2 (external data, written to <task_dir>/eval/new_test/):
       mars-rec evaluate --task-id <ID> --data new_test.parquet --ranking-metrics
+
+    \b
+    Re-ranked (written to <task_dir>/eval/rerank-MMRReranker/; metadata.json untouched):
+      mars-rec evaluate --task-id <ID> --reranker mars_rec.reranking.MMRReranker \\
+        --reranker-params '{"similarity_column": "genre", "lambda_": 0.7}'
     """
     import sys
 
@@ -971,6 +1031,14 @@ def evaluate_cmd(
             validate_eval_name(eval_name)
         if data is not None and eval_name == DEFAULT_EVAL_NAME and output is None:
             raise ValueError(f"The evaluation name {DEFAULT_EVAL_NAME!r} is reserved for the original test split.")
+        if reranker is not None and eval_name == DEFAULT_EVAL_NAME and output is None:
+            raise ValueError(
+                f"The evaluation name {DEFAULT_EVAL_NAME!r} holds the model's own metrics: pick another --name."
+            )
+        if reranker is not None and split == "val":
+            raise ValueError("--reranker re-ranks the test queries: use --split test (or all).")
+        if reranker_params and reranker is None:
+            raise ValueError("--reranker-params needs --reranker.")
     except ValueError as exc:
         click.echo(f"Error: {exc}", err=True)
         raise SystemExit(1)
@@ -987,6 +1055,10 @@ def evaluate_cmd(
         output_dir=output,
         enable_prefilter=prefilter,
         eval_name=eval_name,
+        reranker=reranker,
+        reranker_params=reranker_params,
+        rerank_depth=rerank_depth,
+        rerank_block_size=rerank_block_size,
     )
 
     # Print summary

@@ -154,6 +154,11 @@ split has a single class, since it is undefined there.
 `--prefilter` ranks the pool of the project's
 [`CandidateProvider`][mars_rec.filtering.CandidateProvider] instead of the full catalog.
 
+`--reranker module.Class --reranker-params '{…}'` evaluates the lists of a
+[reranker](../concepts/reranking.md) (diversity, exposure fairness) applied to the model's top
+`--rerank-depth` candidates. It writes to `eval/rerank-<ClassName>/` and leaves `metadata.json` alone.
+`predict` takes the same options.
+
 ## Exporting for serving: `mars-rec export`
 
 `mars-rec export` saves the trained model in a format that runs without MARS-Rec, next to an

@@ -810,6 +810,11 @@ def evaluate_rankings(
     seed: int = 0,
     n_bootstrap: int = 0,
     score_sample_size: int = 200_000,
+    reranker: Optional[Any] = None,
+    rerank_context: Optional[Any] = None,
+    rerank_depth: int = 100,
+    rerank_block_size: int = 64,
+    timestamps: Optional[Sequence[Optional[float]]] = None,
     groups: Optional[ItemGroups] = None,
 ) -> RankingResult:
     """Rank every query's candidates and compute model + baseline metrics.
@@ -827,13 +832,27 @@ def evaluate_rankings(
         each with its own generator, so they never change the ranking).
     :param n_bootstrap: Bootstrap resamples for the confidence intervals; ``0`` skips them.
     :param score_sample_size: Cap on :attr:`RankingResult.other_scores`.
+    :param reranker: A :class:`mars_rec.reranking.Reranker`. Each query's top
+        ``rerank_depth`` candidates (model order, same tie-break) are re-ranked
+        and the served lists are evaluated; the popularity baseline is not
+        re-ranked. With :class:`~mars_rec.reranking.IdentityReranker` the
+        metrics equal those without a reranker.
+    :param rerank_context: The :class:`~mars_rec.reranking.RerankContext`
+        (item attributes, seeded generator); defaults to an empty one.
+    :param rerank_depth: Candidates handed to the reranker per query (at least the largest cutoff).
+    :param rerank_block_size: Queries per block for batch rerankers.
+    :param timestamps: Per-query timestamps (aligned with ``queries``): the stream
+        order of stateful / batch rerankers.
     :param groups: Item groups: adds :func:`compute_group_exposure_metrics` to the model's and
         the baseline's metrics (candidates per group counted after removing seen items).
     """
     if not (len(queries) == len(scores) == len(candidates)):
         raise ValueError("queries, scores and candidates must be aligned")
+    if timestamps is not None and len(timestamps) != len(queries):
+        raise ValueError("timestamps must be aligned with queries")
     ks = sorted(set(int(k) for k in ks))
     max_k = ks[-1]
+    pool_k = max(max_k, int(rerank_depth)) if reranker is not None else max_k
     rng = np.random.default_rng(seed)
     baseline_rng = np.random.default_rng(seed + 1)
 
@@ -873,7 +892,9 @@ def evaluate_rankings(
         if len(rel) == 0:
             continue
 
-        items, item_scores = rank_candidates(score, cand, max_k, rng)
+        # The tie-break draws one number per candidate whatever k is, so the first
+        # max_k of a deeper pool are exactly the plain top-max_k.
+        items, item_scores = rank_candidates(score, cand, pool_k, rng)
         if member is not None:
             # Pools shared by many queries (the catalogue) are counted once; seen items are subtracted.
             if id(pool) not in pool_counts:
@@ -900,6 +921,21 @@ def evaluate_rankings(
             baseline_items.append(rank_candidates(pop_scores, cand, max_k, baseline_rng)[0])
 
     evaluated = queries.subset(np.asarray(keep, dtype=np.int64))
+    rerank_protocol: Optional[Dict[str, Any]] = None
+    if reranker is not None:
+        top_items, top_scores, rerank_protocol = _apply_reranker(
+            reranker,
+            evaluated,
+            top_items,
+            top_scores,
+            max_k,
+            rerank_context,
+            rerank_block_size,
+            [timestamps[q] for q in keep] if timestamps is not None else None,
+            n_catalog_items,
+            seed,
+        )
+        rerank_protocol["depth"] = int(pool_k)
     metric_kwargs = dict(
         ks=ks,
         users=evaluated.users,
@@ -953,6 +989,8 @@ def evaluate_rankings(
         protocol["confidence_intervals"] = (
             f"95% percentile bootstrap over users, model and baseline paired ({n_bootstrap} resamples, seed={seed})"
         )
+    if rerank_protocol is not None:
+        protocol["reranker"] = rerank_protocol
     return RankingResult(
         metrics=metrics,
         baseline_metrics=baseline,
@@ -966,6 +1004,47 @@ def evaluate_rankings(
         other_scores=other,
         per_query=per_query,
     )
+
+
+def _apply_reranker(
+    reranker: Any,
+    queries: RankingQueries,
+    pools: List[np.ndarray],
+    pool_scores: List[np.ndarray],
+    n: int,
+    context: Optional[Any],
+    block_size: int,
+    timestamps: Optional[List[Optional[float]]],
+    n_catalog_items: Optional[int],
+    seed: int,
+) -> Tuple[List[np.ndarray], List[np.ndarray], Dict[str, Any]]:
+    """Re-rank each query's pool (:func:`mars_rec.reranking.rerank_queries`); served lists of ``n`` items."""
+    from mars_rec.reranking import RerankContext, RerankQuery, rerank_queries
+
+    if context is None:
+        n_items = int(max((int(p.max()) + 1 for p in pools if len(p)), default=0))
+        context = RerankContext(n_items=max(n_items, int(n_catalog_items or 0)), rng=np.random.default_rng(seed))
+    rerank_inputs = [
+        RerankQuery(
+            candidates=pool,
+            scores=pool_scores[i],
+            user=queries.users[i],
+            timestamp=None if timestamps is None or timestamps[i] is None else float(timestamps[i]),
+            index=i,
+        )
+        for i, pool in enumerate(pools)
+    ]
+    served = rerank_queries(reranker, rerank_inputs, n, context, block_size=block_size)
+    items = [pool[pos] for pool, pos in zip(pools, served)]
+    scores = [score[pos] for score, pos in zip(pool_scores, served)]
+    has_time = bool(rerank_inputs) and all(q.timestamp is not None for q in rerank_inputs)
+    protocol = dict(reranker.describe())
+    protocol["order"] = (
+        ("timestamp" if has_time else "query order") if (reranker.stateful or reranker.batch) else "independent"
+    )
+    if reranker.batch:
+        protocol["block_size"] = int(block_size)
+    return items, scores, protocol
 
 
 # ---------------------------------------------------------------------------
