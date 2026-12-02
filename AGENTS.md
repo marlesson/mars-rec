@@ -40,7 +40,7 @@ MARS-Rec is a framework for training deep learning models for recommendation sys
 ```
 src/mars_rec/          # Framework source code (the only installable package)
   meta_config.py            # ProjectConfig, Column, IOType — central definitions
-  cli.py                    # CLI (Click): "run supervised", "run data", "task-id", "list", "results", "predict", "evaluate", "export", "visualize"
+  cli.py                    # CLI (Click): "run supervised", "run data", "task-id", "list", "results", "compare", "predict", "evaluate", "export", "visualize"
   run_config.py             # Run files (.toml/.yaml/.json) → validated task params / Luigi config section (`run supervised --config`)
   filtering.py              # CandidateProvider / CandidateFilter — inference-time candidate pools
   inference.py              # Standalone inference + evaluation (run_inference, run_evaluate)
@@ -134,7 +134,7 @@ The pipeline follows this sequence orchestrated by Luigi:
    ├── Optional (ranking_metrics=True): full-catalog ranking evaluation (evaluation.py) → ranking_metrics,
    │   ranking_baseline, ranking_protocol + ROC-AUC in metadata.json
    └── Saves artifacts: params.json + metadata.json at the root, model/ (weights.ckpt, index_mapping.pkl, …),
-       training/ (history.csv, plots, samples) and eval/test/ (metrics.json, predictions.csv, plots/)
+       training/ (history.csv, plots, samples) and eval/test/ (metrics.json, predictions.csv, per_query.parquet, plots/)
 ```
 
 After training, two standalone entry points reuse the same artifacts:
@@ -203,6 +203,8 @@ def forward(self, user_ids, item_ids):
     return torch.sigmoid(score).squeeze(-1)  # [batch, 1] → [batch]
 ```
 
+Point-wise models can implement the optional factorised scoring protocol, `encode_query(*inputs)` plus `score_matrix(query, items) -> [B, n_items]` (`model/abstract.py::has_factorized_scoring`; reference: `examples/synthetic/model.py`). Full-catalogue ranking (test evaluation, `val_<ranking metric>` per epoch, `mars-rec predict`) then goes through `inference.score_candidates_factorized` instead of expanding `n_queries × n_items` rows. Dispatch: `SupervisedModelTraining._use_factorized_scoring`. It falls back when the project has `candidate_feature_lookup`/`candidate_feature_fn` or `ranking_scoring="expand"` (ID-neutral at `auto`). `contract.py::check_factorized_scoring` checks the scores equal `forward()` with the item swapped.
+
 For CE-based next-item prediction, return logits without squeezing:
 
 ```python
@@ -238,7 +240,7 @@ Luigi marks tasks as DONE based on the existence of output files. For `Supervise
 
 ### 7. CLI commands
 
-The CLI exposes nine commands rooted at `mars-rec`:
+The CLI exposes ten commands rooted at `mars-rec`:
 
 | Command | Purpose |
 |---|---|
@@ -247,6 +249,7 @@ The CLI exposes nine commands rooted at `mars-rec`:
 | `run data <module> <Task>` | Run an arbitrary Luigi task (e.g. just the data preparation). |
 | `list [--project] [--limit]` | List executed runs (date, project, model, epochs, task_id). |
 | `results [--project] [--metric] [--sort-by] [--params] [--limit] [--group-seeds]` | Compare metrics across runs; reads `params.json` + `history.csv` + `metadata.json`. Epoch metrics (including `val_<ranking metric>` columns when training monitored one) are those of the best epoch (`metadata.json` `history.best_metrics`, else `monitor_metric`/`monitor_mode` over `history.csv`), not the last. `--group-seeds` merges runs whose params differ only in `seed` into `mean ± std` rows with `n_seeds`. |
+| `compare --task-ids A,B[,C] [--metric ndcg@10 ...] [--test bootstrap\|permutation] [--by user\|query] [--holm] [--intersect]` | Paired significance tests between runs on the same test queries: reads `eval/<eval>/per_query.parquet` (written by the test evaluation), refuses runs with different query sets / ground truth unless `--intersect`, averages per user, prints mean difference (B − A), paired bootstrap CI and p-value per pair; `--holm` adjusts. Implemented in `stats.py` (numpy only, seeded). |
 | `predict --task-id … --data … [--top-k] [--device] [--reranker …]` | Standalone batch inference → `result.json` with top-k items per user. Implemented in `inference.run_inference`. `--reranker` re-ranks the top `--rerank-depth` items per row. |
 | `evaluate --task-id … [--data] [--name] [--metric] [--ranking-metrics] [--split]` | Re-run evaluation on original splits (Flow 1) or on an external CSV/parquet (Flow 2). Implemented in `simulation.training.run_evaluate`. Each evaluation writes to `eval/<name>/` (`test` for Flow 1, the `--data` file stem for Flow 2); only `eval/test` refreshes `metadata.json`, which is what `list/results` read. `--reranker module.Class [--reranker-params JSON] [--rerank-depth] [--rerank-block-size]` evaluates a `reranking.Reranker` applied to the model's top candidates (default name `rerank-<Class>`, `test` refused). |
 | `export --task-id … [--format {pt2,torchscript,onnx}] [--data] [--output]` | Export `forward` with a dynamic batch dim (`export.py::export_model`), reload it and check it against the model on two batch sizes, and write `export.json` (inputs/output contract). Example inputs: the run's validation split (real array/metadata shapes), else `--data`, else a synthetic batch for scalar-only inputs. ONNX needs `onnx` + `onnxscript` (not dependencies). Index mapping stays outside the export. |
@@ -318,7 +321,7 @@ trained model (like `resume`) uses `significant=False` instead.
 - `simulation/training.py::run_evaluate` re-builds a `SupervisedModelTraining` instance from `params.json`, points it to the existing task dir (`task._source_task_dir`), and runs the same `evaluate()` method as the original training. Two flows: original splits (`data_path=None`) or external dataset.
 - Rerankers (`reranking.py`) plug into `evaluation.py::evaluate_rankings(reranker=…)`: the pool is the plain ranking's top `rerank_depth` (same tie-break, so `IdentityReranker` reproduces the metrics exactly), replay order / blocks / `reset` / `observe` live in `reranking.rerank_queries`. Item attributes come from the split CSVs (`SupervisedModelTraining._item_attributes`).
 - `evaluation.py` is the single implementation of the offline ranking protocol and metrics (see `docs/concepts/evaluation.md`). Training, `simulation.training.run_evaluate` and `inference.run_evaluate` all call it; never re-implement NDCG / recall / etc. elsewhere.
-- `run_evaluate` writes `eval/<name>/{metrics.json,predictions.csv,plots/}` and refreshes `metadata.json` (what `list` / `results` read for ranking + ROC-AUC metrics) only for the canonical `eval/test` evaluation, so external-data evaluations never overwrite the training-time numbers.
+- `run_evaluate` writes `eval/<name>/{metrics.json,predictions.csv,per_query.parquet,plots/}` and refreshes `metadata.json` (what `list` / `results` read for ranking + ROC-AUC metrics) only for the canonical `eval/test` evaluation, so external-data evaluations never overwrite the training-time numbers.
 
 ## Documentation
 

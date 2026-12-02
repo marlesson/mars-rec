@@ -4,6 +4,11 @@ Matrix factorisation with biases — the simplest useful recommender.
     score(u, i) = <p_u, q_i> + b_u + b_i + b
 
 Returns one logit per row (``[batch]``), so it trains with ``bce_logits``.
+
+It also implements the factorised scoring protocol (``encode_query`` /
+``score_matrix``): the full-catalogue ranking evaluation then computes
+``[p_u, b_u + b] @ [q_i, 1]^T + b_i`` once per query instead of running
+``forward()`` on every (query, item) pair.
 """
 
 from typing import Any, Dict
@@ -38,3 +43,12 @@ class SyntheticMF(RecommenderModule):
         dot = (self.user_emb(user_ids) * self.item_emb(item_ids)).sum(dim=-1)
         bias = self.user_bias(user_ids).squeeze(-1) + self.item_bias(item_ids).squeeze(-1)
         return dot + bias + self.global_bias  # [B] logits
+
+    def encode_query(self, user_ids: torch.Tensor, item_ids: torch.Tensor) -> torch.Tensor:
+        # Item-independent part of the score: the user vector plus the user and global biases.
+        user_bias = self.user_bias(user_ids) + self.global_bias  # [B, 1]
+        return torch.cat([self.user_emb(user_ids), user_bias], dim=-1)  # [B, n_factors + 1]
+
+    def score_matrix(self, query: torch.Tensor, items: torch.Tensor) -> torch.Tensor:
+        user_vec, user_bias = query[:, :-1], query[:, -1:]
+        return user_vec @ self.item_emb(items).T + user_bias + self.item_bias(items).squeeze(-1)  # [B, n_items]

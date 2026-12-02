@@ -294,6 +294,15 @@ def predict_top_k(
 # ---------------------------------------------------------------------------
 
 
+def _top_k_of_catalog(scores: List[torch.Tensor], catalog: np.ndarray, k: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Top-``k`` catalogue items (and scores) of each row's ``[n_catalog]`` scores."""
+    actual_k = min(k, len(catalog))
+    if not scores:
+        return np.empty((0, actual_k), dtype=np.int64), np.empty((0, actual_k), dtype=np.float32)
+    values, positions = torch.stack(scores).topk(actual_k, dim=1)
+    return catalog[positions.numpy()], values.numpy()
+
+
 def build_reverse_item_mapping(
     index_mapping: Dict[str, Dict[Any, int]],
     output_column: str,
@@ -352,7 +361,9 @@ def _rerank_predictions(
     from mars_rec.reranking import RerankContext, RerankQuery, rerank_queries
 
     if indices.ndim != 2 or (indices.shape[1] == 1 and len(rev_map) > 1):
-        raise ValueError("re-ranking needs a model that scores the item vocabulary ([batch, n_items] output)")
+        raise ValueError(
+            "re-ranking needs a model that ranks the catalogue: [batch, n_items] output or encode_query / score_matrix"
+        )
     columns = list(reranker.required_item_columns())
     run_seed = int(params.get("seed", 42)) if seed is None else int(seed)
     if columns:
@@ -474,7 +485,6 @@ def run_inference(
         device,
     )
     output_col = project_config.output_column.name
-    rev_map = build_reverse_item_mapping(index_mapping, output_col)
     reranker_obj = None
     if reranker is not None:
         from mars_rec.reranking import load_reranker
@@ -482,14 +492,36 @@ def run_inference(
         reranker_obj = load_reranker(reranker, reranker_params)
     elif reranker_params:
         raise ValueError("reranker_params needs a reranker")
-    top_k_indices, top_k_scores = predict_top_k(
-        model,
-        dataset,
-        batch_size=batch_size,
-        k=max(k, int(rerank_depth)) if reranker_obj is not None else k,
-        device=device,
-        exclude_indices=reserved_logit_indices(rev_map, _n_output_classes(index_mapping, output_col)),
-    )
+    depth = max(k, int(rerank_depth)) if reranker_obj is not None else k
+    from mars_rec.model.abstract import has_factorized_scoring
+
+    if project_config.item_is_input and has_factorized_scoring(model):
+        # Point-wise model with the factorised protocol: rank the whole catalogue per row.
+        item_col = project_config.item_column.name
+        rev_map = build_reverse_item_mapping(index_mapping, item_col)
+        catalog = np.asarray(sorted(rev_map), dtype=np.int64)
+        logger.info("  factorised scoring: %d rows × %d catalogue items", len(df_processed), len(catalog))
+        scores, _ = score_candidates_factorized(
+            model,
+            df_processed,
+            project_config,
+            index_mapping,
+            catalog,
+            batch_size=batch_size,
+            device=device,
+            show_progress=False,
+        )
+        top_k_indices, top_k_scores = _top_k_of_catalog(scores, catalog, depth)
+    else:
+        rev_map = build_reverse_item_mapping(index_mapping, output_col)
+        top_k_indices, top_k_scores = predict_top_k(
+            model,
+            dataset,
+            batch_size=batch_size,
+            k=depth,
+            device=device,
+            exclude_indices=reserved_logit_indices(rev_map, _n_output_classes(index_mapping, output_col)),
+        )
     if reranker_obj is not None:
         top_k_indices = _rerank_predictions(
             reranker_obj,
@@ -1052,6 +1084,112 @@ def score_candidates_ce(
         scores = logits_all[i, torch.as_tensor(eligible)]
         out_scores.append(scores)
         out_eligible.append(eligible)
+
+    return out_scores, out_eligible
+
+
+def score_candidates_factorized(
+    model: nn.Module,
+    df_processed: pd.DataFrame,
+    project_config: ProjectConfig,
+    index_mapping: Dict[str, Dict[Any, int]],
+    full_catalog: np.ndarray,
+    candidate_provider: Optional[CandidateProvider] = None,
+    batch_size: int = 1024,
+    item_chunk_size: int = 65_536,
+    device: str = "cpu",
+    show_progress: bool = True,
+    embeddings_for_metadata: Optional[Dict[str, np.ndarray]] = None,
+) -> Tuple[List[torch.Tensor], List[np.ndarray]]:
+    """Score per-row candidates through the factorised protocol (``encode_query`` / ``score_matrix``).
+
+    For point-wise models that implement the protocol (see
+    :class:`~mars_rec.model.abstract.RecommenderModule`). Each row is encoded
+    once and scored against its candidates with ``score_matrix``, in chunks of
+    ``item_chunk_size`` items, instead of running ``forward()`` on one
+    expanded row per (row, candidate) pair as :func:`score_candidates_bce`
+    does. The scores are the same (the contract check verifies it).
+
+    Algorithm::
+
+        for batch of rows:
+            query = model.encode_query(*inputs)              # once per row
+            items = union of the rows' candidates (the catalogue without a provider)
+            scores = model.score_matrix(query, items)        # [B, n_items], item chunks
+            scores[i] = scores[i, positions of eligible[i]]
+
+    Item-dependent input columns (``candidate_feature_lookup`` /
+    ``candidate_feature_fn``) cannot be expressed this way: use
+    :func:`score_candidates_bce` for such projects.
+
+    Returns ``(turn_scores, eligible_per_row)`` — same format as
+    :func:`score_candidates_bce`.
+    """
+    from mars_rec.model.abstract import has_factorized_scoring
+
+    if not has_factorized_scoring(model):
+        raise AttributeError(
+            "score_candidates_factorized requires model.encode_query(*inputs) and model.score_matrix(query, items)."
+        )
+    torch_device = torch.device(device)
+    full_catalog = np.asarray(full_catalog, dtype=np.int64)
+
+    ds = InteractionsDataset(df_processed, embeddings_for_metadata, project_config, index_mapping)
+    loader = NoAutoCollationDataLoader(
+        ds,
+        batch_sampler=FasterBatchSampler(ds, batch_size, shuffle=False),
+        num_workers=0,
+        pin_memory=False,
+    )
+
+    out_scores: List[torch.Tensor] = []
+    out_eligible: List[np.ndarray] = []
+    row_cursor = 0
+    iterator = tqdm(loader, desc="Scoring (factorised)") if show_progress else loader
+    with torch.no_grad():
+        for x, _ in iterator:
+            inputs = x if isinstance(x, (list, tuple)) else [x]
+            inputs = [t.to(torch_device) if isinstance(t, torch.Tensor) else t for t in inputs]
+            query = model.encode_query(*inputs)
+            n_rows = len(query)
+
+            if candidate_provider is None:
+                eligible_per_row = [full_catalog] * n_rows
+                items = full_catalog
+            else:
+                eligible_per_row = [
+                    np.asarray(
+                        candidate_provider.get_candidates(df_processed.iloc[row_cursor + j].to_dict(), full_catalog),
+                        dtype=np.int64,
+                    )
+                    for j in range(n_rows)
+                ]
+                items = np.unique(np.concatenate(eligible_per_row)) if eligible_per_row else full_catalog
+            row_cursor += n_rows
+
+            if len(items) == 0:
+                for eligible in eligible_per_row:
+                    out_scores.append(torch.empty(0))
+                    out_eligible.append(eligible)
+                continue
+            chunks = []
+            for start in range(0, len(items), item_chunk_size):
+                item_t = torch.as_tensor(items[start : start + item_chunk_size], device=torch_device)
+                s = model.score_matrix(query, item_t)
+                if s.shape != (n_rows, len(item_t)):
+                    raise ValueError(
+                        f"score_matrix returned shape {tuple(s.shape)}; expected ({n_rows}, {len(item_t)}) "
+                        "= [rows, items]"
+                    )
+                chunks.append(s.float().cpu())
+            scores = torch.cat(chunks, dim=1)  # [n_rows, len(items)]
+
+            for j, eligible in enumerate(eligible_per_row):
+                if candidate_provider is None:
+                    out_scores.append(scores[j])
+                else:
+                    out_scores.append(scores[j, torch.as_tensor(np.searchsorted(items, eligible))])
+                out_eligible.append(eligible)
 
     return out_scores, out_eligible
 

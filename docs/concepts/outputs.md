@@ -28,6 +28,7 @@ Every training run writes to `$OUTPUT_PATH/models/SupervisedModelTraining/result
     ├── test/                        # Post-training evaluation on the original test split
     │   ├── metrics.json             # Point-wise, ranking (+ baseline, protocol, confidence intervals), ROC-AUC, classification_threshold
     │   ├── predictions.csv          # Top-k items per ranking query (ranking_metrics=True)
+    │   ├── per_query.parquet        # Per-query ndcg / hit_rate / recall / … @k, for `mars-rec compare`
     │   └── plots/
     │       ├── scores.png           # Score distribution of the ranked candidates (ranking_metrics=True)
     │       ├── ranking_metrics.png  # Model vs popularity for every <metric>@k (ranking_metrics=True)

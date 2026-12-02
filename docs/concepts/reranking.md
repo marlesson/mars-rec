@@ -100,7 +100,8 @@ mars-rec evaluate --task-id <TASK_ID> --reranker my_project.rerank.NoveltyBoost 
 `rerank` returns **positions** into `query.candidates`, without repeats. Constructor arguments are the
 `--reranker-params`, and `describe()` records them in the protocol, so keep them JSON-serialisable.
 
-!!! note "`predict` needs `[batch, n_items]` logits"
-    `mars-rec predict --reranker` re-ranks the model's top `--rerank-depth` items per row, so like
-    `predict` itself it needs a model that scores the item vocabulary (`ce`). Rows are replayed in
-    timestamp order when the input has the project's timestamp column, else in file order.
+!!! note "Which models `predict --reranker` supports"
+    `mars-rec predict --reranker` re-ranks the model's top `--rerank-depth` items per row. Like
+    `predict` itself, it needs a model that ranks the catalogue: one that scores the item vocabulary
+    (`ce`), or a point-wise model with [factorised scoring](models.md#factorised-scoring). Rows are
+    replayed in timestamp order when the input has the project's timestamp column, else in file order.

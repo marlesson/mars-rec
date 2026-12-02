@@ -75,6 +75,31 @@ The expected output depends on the loss function:
     error: with `mse` it broadcasts against the `[batch_size]` target into a `[batch_size, batch_size]`
     loss and trains on the wrong objective.
 
+## Factorised scoring
+
+Ranking the catalogue for a point-wise model means scoring every (query, item) pair. By default each
+pair is a row through `forward()`, so the user / query tower runs once per item. When the score splits
+into a query part and an item part, as in matrix factorisation, two-tower or dot-product NCF models,
+implement two optional methods and ranking encodes each query once:
+
+```python
+def encode_query(self, user_ids, item_ids):             # same inputs as forward(); ignore the item
+    return torch.cat([self.user_emb(user_ids), self.user_bias(user_ids) + self.global_bias], dim=-1)
+
+def score_matrix(self, query, items):                    # [B, ...] x [n_items] → [B, n_items]
+    user_vec, user_bias = query[:, :-1], query[:, -1:]
+    return user_vec @ self.item_emb(items).T + user_bias + self.item_bias(items).squeeze(-1)
+```
+
+`score_matrix(encode_query(x), items)[b, j]` must equal `forward()` on row `b` with its item replaced
+by `items[j]`. It must use the same sigmoid convention as `forward()`, and match `recommendation_score`
+when the model defines one. It does not have to be bilinear: `q @ V.T + b + adapter(q)[group(i)]` is
+fine. The contract check verifies the equality on training rows before the first epoch. It also scores
+rows against items other than their own, so an `encode_query` that reads the item column fails. Every
+item-dependent signal must come from the item index. Projects that rewrite item features per candidate
+fall back to the expanded rows. `examples/synthetic/model.py` is the reference implementation. See
+[How candidates are scored](evaluation.md#how-candidates-are-scored) for the dispatch rules.
+
 ## Self-loss models
 
 Some objectives need more than the per-row score and the target: pairwise BPR against the model's own
@@ -127,6 +152,7 @@ raises [`ModelContractError`][mars_rec.model.contract.ModelContractError] when:
   `C` above every target index.
 - The training step (loss, auxiliary loss, metrics) fails, or the loss is not a scalar. A model with
   `compute_loss` also runs a validation step.
+- The model implements `encode_query` / `score_matrix` and their scores differ from `forward()`.
 - `loss_function="dummy"`, the model has no `compute_loss`, and epochs are selected by `val_loss`.
 
 Other losses (ranking, embedding, custom) are checked through the training step only. The check runs

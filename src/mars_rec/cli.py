@@ -11,6 +11,7 @@ commands installed by ``pip install -e .``:
 - ``mars-rec task-id`` — print the task id a ``run supervised`` would get,
   without running it.
 - ``mars-rec list`` — list previously executed runs.
+- ``mars-rec compare`` — paired significance tests between runs (:mod:`mars_rec.stats`).
 - ``mars-rec results`` — compare per-run metrics / hyperparameters.
 - ``mars-rec predict`` / ``evaluate`` — wrappers around
   :mod:`mars_rec.inference` and
@@ -637,6 +638,166 @@ def _reranker_options(fn):
         "(e.g. mars_rec.reranking.MMRReranker).",
     )(fn)
     return fn
+
+
+def _load_per_query(task_id: str, eval_name: str):
+    """``eval/<eval_name>/per_query.parquet`` of a run, as a DataFrame."""
+    import pandas as pd
+
+    from mars_rec.utils.files import get_eval_dir, get_per_query_path
+
+    task_dir = task_id if os.path.isdir(task_id) else os.path.join(_get_results_dir(), task_id)
+    if not os.path.isdir(task_dir):
+        raise click.UsageError(f"run {task_id!r} not found under {_get_results_dir()}")
+    path = get_per_query_path(get_eval_dir(task_dir, eval_name))
+    if not os.path.exists(path):
+        raise click.UsageError(
+            f"{path} does not exist: run {task_id} has no per-query ranking metrics for eval {eval_name!r}. "
+            f"Re-run: mars-rec evaluate --task-id {task_id} --ranking-metrics"
+        )
+    frame = pd.read_parquet(path)
+    if frame.duplicated(["user", "query"]).any():
+        raise click.UsageError(f"{path}: duplicated (user, query) rows")
+    return frame.set_index(["user", "query"])
+
+
+def _align_per_query(frames: dict, intersect: bool):
+    """Restrict every run to the same (user, query) rows, in the same order; check the ground truth."""
+    names = list(frames)
+    common = frames[names[0]].index
+    for name in names[1:]:
+        common = common.intersection(frames[name].index)
+    for name in names:
+        extra = len(frames[name].index) - len(common)
+        if extra and not intersect:
+            raise click.UsageError(
+                f"the runs were not evaluated on the same queries: {extra} of the {len(frames[name])} queries of "
+                f"{name} are not in every other run (different test split, sample_size_eval or seed?). "
+                "Pass --intersect to compare on the shared queries only."
+            )
+    if len(common) == 0:
+        raise click.UsageError("the runs have no query in common")
+    common = common.sort_values()
+    aligned = {name: frames[name].loc[common] for name in names}
+    reference = aligned[names[0]]["relevant"].to_numpy()
+    for name in names[1:]:
+        differs = int((aligned[name]["relevant"].to_numpy() != reference).sum())
+        if differs:
+            raise click.UsageError(
+                f"{differs} queries have different relevant items in {names[0]} and {name}: "
+                "the runs were evaluated on different data"
+            )
+    return aligned
+
+
+@cli.command("compare")
+@click.option("--task-ids", required=True, help="Comma-separated task ids (two or more), compared pairwise.")
+@click.option(
+    "--metric",
+    "metrics",
+    multiple=True,
+    default=("ndcg@10",),
+    show_default=True,
+    help="Per-query ranking metric (ndcg, hit_rate, recall, precision, mrr, map @k); repeat for several.",
+)
+@click.option("--eval", "eval_name", default="test", show_default=True, help="Evaluation name (eval/<name>/).")
+@click.option(
+    "--test",
+    "test_name",
+    type=click.Choice(["bootstrap", "permutation"]),
+    default="bootstrap",
+    show_default=True,
+    help="Paired test behind the p-value (the interval is always the paired bootstrap one).",
+)
+@click.option("--n-resamples", default=10_000, show_default=True, type=int, help="Bootstrap / permutation resamples.")
+@click.option("--level", default=0.95, show_default=True, type=float, help="Confidence level of the interval.")
+@click.option("--seed", default=0, show_default=True, type=int, help="Seed of the resampling.")
+@click.option(
+    "--by",
+    type=click.Choice(["user", "query"]),
+    default="user",
+    show_default=True,
+    help="Paired unit: users (queries averaged per user first, like the reported metrics) or queries.",
+)
+@click.option("--holm", is_flag=True, default=False, help="Add Holm-Bonferroni adjusted p-values (all comparisons).")
+@click.option(
+    "--intersect", is_flag=True, default=False, help="Compare on the queries every run has, instead of failing."
+)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Print the results as JSON.")
+def compare(task_ids, metrics, eval_name, test_name, n_resamples, level, seed, by, holm, intersect, as_json):
+    """Paired significance tests between runs evaluated on the same test queries.
+
+    Reads ``eval/<eval>/per_query.parquet`` of each run (written by the test
+    evaluation when ``ranking_metrics`` is on), aligns the queries, averages
+    each run per user and tests the per-user differences. For every pair
+    ``(A, B)`` in the order given and every metric it prints the means, the
+    difference ``B - A`` with its paired bootstrap interval, and the two-sided
+    p-value. Runs evaluated on different queries are refused (see
+    ``--intersect``). See :mod:`mars_rec.stats`.
+    """
+    import itertools
+
+    import pandas as pd
+
+    from mars_rec.stats import PAIRED_TESTS, holm as holm_adjust, per_user_means
+
+    ids = [t.strip() for t in task_ids.split(",") if t.strip()]
+    if len(ids) < 2 or len(set(ids)) != len(ids):
+        raise click.BadParameter("give two or more distinct task ids", param_hint="--task-ids")
+    aligned = _align_per_query({t: _load_per_query(t, eval_name) for t in ids}, intersect)
+    reference = aligned[ids[0]]
+    for metric in metrics:
+        if metric not in reference.columns:
+            available = [c for c in reference.columns if "@" in c]
+            raise click.BadParameter(
+                f"{metric!r} is not in per_query.parquet; available: {available}", param_hint="--metric"
+            )
+    users = reference.index.get_level_values("user").to_numpy()
+
+    def units(task_id, metric):
+        values = aligned[task_id][metric].to_numpy(dtype=float)
+        return per_user_means(values, users)[1] if by == "user" else values
+
+    test = PAIRED_TESTS[test_name]
+    rows = []
+    for metric in metrics:
+        for a, b in itertools.combinations(ids, 2):
+            result = test(units(a, metric), units(b, metric), n_resamples=n_resamples, level=level, seed=seed)
+            rows.append({"metric": metric, "a": a, "b": b, **result.to_dict()})
+    table = pd.DataFrame(rows)
+    if holm:
+        table["p_holm"] = holm_adjust(table["p_value"].to_numpy())
+
+    if as_json:
+        records = table.to_dict("records")
+        click.echo(json.dumps({"by": by, "n_queries": len(reference), "results": records}, indent=2))
+        return
+    click.echo(
+        f"{len(reference)} queries, {len(set(users))} users; paired by {by} "
+        f"({test_name}, {n_resamples} resamples, seed {seed}); difference = B - A"
+    )
+    pct = int(round(level * 100))
+    prefix = os.path.commonprefix(ids)  # task ids share "<TaskFamily>____<batch>____": show the hashes
+
+    def short(task_id):
+        return f"…{task_id[len(prefix) :]}" if len(prefix) > 3 else task_id
+
+    shown = pd.DataFrame(
+        {
+            "metric": table["metric"],
+            "A": table["a"].map(short),
+            "B": table["b"].map(short),
+            "mean A": table["mean_a"].map("{:.4f}".format),
+            "mean B": table["mean_b"].map("{:.4f}".format),
+            "B - A": table["difference"].map("{:+.4f}".format),
+            "rel": table["relative_difference"].map(lambda v: "-" if pd.isna(v) else f"{v:+.1%}"),
+            f"{pct}% CI": [f"[{lo:+.4f}, {hi:+.4f}]" for lo, hi in zip(table["ci_low"], table["ci_high"])],
+            "p": table["p_value"].map("{:.4g}".format),
+        }
+    )
+    if holm:
+        shown["p (Holm)"] = table["p_holm"].map("{:.4g}".format)
+    click.echo(shown.to_string(index=False))
 
 
 @cli.command("predict")

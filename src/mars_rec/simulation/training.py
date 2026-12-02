@@ -112,7 +112,7 @@ from mars_rec.evaluation import (
 )
 from mars_rec.filtering import AvailableItemsColumnProvider, CandidateProvider
 from mars_rec.meta_config import IOType, ProjectConfig
-from mars_rec.model.abstract import RecommenderModule
+from mars_rec.model.abstract import RecommenderModule, has_factorized_scoring
 from mars_rec.model.contract import check_validation_loss, preserved_random_state, validate_model_contract
 from mars_rec.torch.data import NoAutoCollationDataLoader, FasterBatchSampler
 from mars_rec.torch.init import lecun_normal_init, he_init
@@ -142,6 +142,7 @@ from mars_rec.utils.files import (
     find_checkpoint,
     get_architecture_path,
     get_eval_dir,
+    get_per_query_path,
     get_eval_plot_path,
     get_eval_results_path,
     get_history_path,
@@ -816,6 +817,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         "torch_compile",
         "torch_compile_params",
         "val_ranking_sample_size",
+        "ranking_scoring",
         "ranking_item_group_column",
         "ranking_group_target",
         "ranking_group_position_weight",
@@ -823,6 +825,10 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
 
     # Ranking validation (``monitor_metric="val_ndcg@10"`` etc.): queries ranked per epoch.
     val_ranking_sample_size: int = luigi.IntParameter(default=2000)
+    # How point-wise models are scored against the catalogue: ``auto`` uses the factorised
+    # protocol (encode_query / score_matrix) when the model has it, ``expand`` always runs
+    # forward() on every (query, item) row (debugging). Does not change the trained model.
+    ranking_scoring: str = luigi.ChoiceParameter(choices=["auto", "expand"], default="auto")
     # Item-group exposure fairness in the test ranking evaluation (mars_rec.evaluation.ItemGroups):
     # the column holding each item's group (a list value = several groups), the target share
     # ("uniform", "catalog" or JSON weights: a list in label order or {label: weight}) and the
@@ -1069,11 +1075,16 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         with preserved_random_state():
             n = max(1, min(n_rows, len(self.train_dataset)))
             batch = default_convert(self.train_dataset[list(range(n))])
+        input_names = [c.name for c in self.project_config.input_columns]
+        item_name = self.project_config.item_column.name
         validate_model_contract(
             self.create_lightning_module(module),
             batch,
             self.loss_function,
-            input_names=[c.name for c in self.project_config.input_columns],
+            input_names=input_names,
+            item_input_index=(
+                input_names.index(item_name) if self.project_config.item_is_input and item_name in input_names else None
+            ),
         )
         logger.info("model contract OK: forward() signature, output shape for '%s', training step", self.loss_function)
 
@@ -2268,7 +2279,12 @@ class SupervisedModelTraining(TorchModelTraining):
         self, query_rows: pd.DataFrame, provider: Optional[CandidateProvider], model: Optional[nn.Module] = None
     ) -> Tuple[List[torch.Tensor], List[np.ndarray]]:
         """Score each query row against its candidates (the trained model unless ``model`` is given)."""
-        from mars_rec.inference import score_candidates_bce, score_candidates_ce, score_candidates_emb
+        from mars_rec.inference import (
+            score_candidates_bce,
+            score_candidates_ce,
+            score_candidates_emb,
+            score_candidates_factorized,
+        )
 
         per_epoch = model is not None  # validation ranking: no progress bar every epoch
         if model is None:
@@ -2287,7 +2303,38 @@ class SupervisedModelTraining(TorchModelTraining):
             return score_candidates_emb(model, **common)
         if not self.project_config.item_is_input:
             return score_candidates_ce(model, **common)
+        if self._use_factorized_scoring(model):
+            return score_candidates_factorized(model, embeddings_for_metadata=self.embeddings_for_metadata, **common)
         return score_candidates_bce(model, embeddings_for_metadata=self.embeddings_for_metadata, **common)
+
+    def _use_factorized_scoring(self, model: nn.Module) -> bool:
+        """Whether point-wise ranking can use the model's ``encode_query`` / ``score_matrix``.
+
+        Needs the protocol, ``ranking_scoring="auto"`` and no per-candidate
+        feature rewrite (those inputs depend on the item, so each candidate
+        needs its own forward pass). The reason for falling back is logged once.
+        """
+        if not has_factorized_scoring(model):
+            return False
+        reason = None
+        if self.ranking_scoring == "expand":
+            reason = "ranking_scoring='expand'"
+        else:
+            extra = self.project_config.dataset_extra_params or {}
+            rewrites = [name for name in (CANDIDATE_LOOKUP_PARAM, CANDIDATE_FN_PARAM) if extra.get(name)]
+            if rewrites:
+                reason = f"the project rewrites item-dependent inputs per candidate ({', '.join(rewrites)})"
+        if not getattr(self, "_logged_ranking_scoring", False):
+            self._logged_ranking_scoring = True
+            if reason:
+                logger.info(
+                    "Ranking: %s has encode_query/score_matrix, but %s: scoring expanded rows",
+                    type(model).__name__,
+                    reason,
+                )
+            else:
+                logger.info("Ranking: factorised scoring (%s.encode_query / score_matrix)", type(model).__name__)
+        return reason is None
 
     def _prepare_ranking_queries(self, frame: pd.DataFrame, sample_size: Optional[int], split: str, cap_param: str):
         """Queries of ``frame``, their indexed rows and the candidate pool (independent of the model)."""
@@ -2536,6 +2583,31 @@ class SupervisedModelTraining(TorchModelTraining):
         predictions_path = ensure_parent_dir(get_test_set_predictions_path(self.eval_output_dir))
         predictions.to_csv(predictions_path, index=False)
         logger.info("Test predictions saved → %s", predictions_path)
+        self._save_per_query_metrics(result, rev_users, rev_items)
+
+    def _save_per_query_metrics(self, result: RankingResult, rev_users: Dict, rev_items: Dict) -> None:
+        """Write ``per_query.parquet``: one row per ranked query, for paired tests (``mars-rec compare``).
+
+        ``query`` is the position of the query's row in the evaluated frame and
+        ``relevant`` its ground truth, so two runs can be checked to rank the
+        same queries. Raw user / item ids (as strings) keep the file readable
+        whatever the run's index mapping.
+        """
+        if not result.per_query:
+            return
+        frame = pd.DataFrame(
+            {
+                "user": [str(rev_users.get(int(u), u)) for u in result.queries.users],
+                "query": result.queries.positions.astype(np.int64),
+                "relevant": [
+                    "|".join(sorted(str(rev_items.get(int(i), i)) for i in rel)) for rel in result.queries.relevant
+                ],
+                **{name: values.astype(np.float64) for name, values in result.per_query.items()},
+            }
+        )
+        path = ensure_parent_dir(get_per_query_path(self.eval_output_dir))
+        frame.to_parquet(path, index=False)
+        logger.info("Per-query ranking metrics saved → %s", path)
 
     def _get_roc_auc_dataset(self) -> Dataset:
         """Return the dataset used for ROC-AUC inference.

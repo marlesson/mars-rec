@@ -428,7 +428,7 @@ def test_rerank_predictions_for_inference():
     )
     np.testing.assert_array_equal(out[0], [5, 4])
     np.testing.assert_array_equal(out[1], [3, 4])
-    with pytest.raises(ValueError, match="item vocabulary"):
+    with pytest.raises(ValueError, match="ranks the catalogue"):
         _rerank_predictions(
             Reverse(), np.zeros((2, 1), dtype=int), np.zeros((2, 1)), 1, rev_map, pd.DataFrame(), None, "", {}, None, {}
         )
