@@ -219,7 +219,44 @@ class RankingValidationCallback(pl.Callback):
             pl_module.log(f"val_{name}", float(value), on_step=False, on_epoch=True, prog_bar=name == "ndcg@10")
 
 
+class ConstrainedSelectionCallback(pl.Callback):
+    """Publish the constrained selection score of every validation epoch (``monitor_constraint``).
+
+    At ``on_validation_end``, before ``EarlyStopping`` and ``ModelCheckpoint``
+    read the monitored value, computes :func:`mars_rec.selection.constrained_score`
+    from the epoch's metrics and stores it in ``trainer.callback_metrics`` under
+    ``val_constrained_score`` (lower is better). The
+    checkpoint and early stopping monitor that key, so the kept epoch is the best
+    ``monitor`` among the epochs that satisfy the constraints, or the epoch closest
+    to them when none does. Must come before ``EarlyStopping`` in the callback list
+    (Lightning always runs ``ModelCheckpoint`` last). Skipped during the sanity check.
+    """
+
+    def __init__(self, monitor: str, mode: str, constraints) -> None:
+        self.monitor = monitor
+        self.mode = mode
+        self.constraints = list(constraints)
+
+    def on_validation_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
+        if trainer.sanity_checking:
+            return
+        import torch
+
+        from mars_rec.selection import CONSTRAINED_SCORE_KEY, constrained_score
+
+        metrics = trainer.callback_metrics
+        missing = [name for name in [self.monitor] + [c.metric for c in self.constraints] if name not in metrics]
+        if missing:
+            raise ValueError(
+                f"monitor_constraint / monitor_metric name metric(s) {missing} that this run does not log; "
+                f"logged: {sorted(k for k in metrics if k != CONSTRAINED_SCORE_KEY)}"
+            )
+        score, _ = constrained_score(metrics, self.monitor, self.mode, self.constraints)
+        metrics[CONSTRAINED_SCORE_KEY] = torch.tensor(score, dtype=torch.float64)
+
+
 __all__ = [
+    "ConstrainedSelectionCallback",
     "DynamicNegativeMiningCallback",
     "LastEpochCheckpoint",
     "NegativeSamplerEpochCallback",
