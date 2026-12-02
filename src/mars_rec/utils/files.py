@@ -312,6 +312,11 @@ def get_test_set_predictions_path(eval_dir: str) -> str:
     return os.path.join(eval_dir, "predictions.csv")
 
 
+def get_per_query_path(eval_dir: str) -> str:
+    """Path to the per-query ranking metrics of one evaluation (``per_query.parquet``)."""
+    return os.path.join(eval_dir, "per_query.parquet")
+
+
 def get_eval_plot_path(eval_dir: str, name: str) -> str:
     """Path to an evaluation plot, e.g. ``name="roc_curve"`` → ``plots/roc_curve.png``."""
     return os.path.join(eval_dir, "plots", f"{name}.png")

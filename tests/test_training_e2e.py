@@ -144,6 +144,7 @@ class TestTrainingArtifacts:
             "training/samples/sample_train_scores.csv",
             "eval/test/metrics.json",
             "eval/test/predictions.csv",
+            "eval/test/per_query.parquet",
             "eval/test/plots/scores.png",
             "eval/test/plots/ranking_metrics.png",
         ):
@@ -265,6 +266,17 @@ class TestTrainingArtifacts:
             assert set(relevant) == set(positives.loc[positives["user_id"] == row["user_id"], "item_id"])
             assert not set(ranked) & seen_by_user.get(row["user_id"], set())
             assert len(ranked) == min(20, row["n_candidates"])
+
+    def test_per_query_metrics_average_to_the_reported_metrics(self, trained_run):
+        per_query = pd.read_parquet(trained_run.task_dir / "eval" / "test" / "per_query.parquet")
+        preds = pd.read_csv(trained_run.task_dir / "eval" / "test" / "predictions.csv")
+        assert len(per_query) == len(preds) == trained_run.metadata["ranking_protocol"]["n_queries"]
+        assert not per_query.duplicated(["user", "query"]).any()
+        assert {"ndcg@10", "hit_rate@10", "recall@10", "mrr@10"} <= set(per_query.columns)
+        ranking = trained_run.metadata["ranking_metrics"]
+        for metric in ("ndcg@10", "hit_rate@5", "recall@20", "map@10"):
+            per_user = per_query.groupby("user")[metric].mean().mean()
+            assert per_user == pytest.approx(ranking[metric]), metric
 
     def test_index_mapping_persisted_with_pad_oov_reservations(self, trained_run):
         """The saved index_mapping must honour OOV=0 / NaN=1 / -1=2
