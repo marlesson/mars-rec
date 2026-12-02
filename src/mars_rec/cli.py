@@ -249,8 +249,12 @@ def _best_epoch_metrics(history, params: dict, history_summary: dict) -> dict:
     monitor = params.get("monitor_metric", "val_loss")
     row = history.iloc[-1]
     if monitor in history.columns and history[monitor].notna().any():
-        values = history[monitor]
-        row = history.loc[values.idxmax() if params.get("monitor_mode", "min") == "max" else values.idxmin()]
+        from mars_rec.utils.plot import selected_epoch_row
+
+        position = selected_epoch_row(
+            history, monitor, params.get("monitor_mode", "min"), params.get("monitor_constraint", "")
+        )
+        row = history.iloc[position]
     return {col: row[col] for col in history.columns if col != "epoch"}
 
 

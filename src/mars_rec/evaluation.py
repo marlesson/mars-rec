@@ -505,6 +505,20 @@ def is_group_metric(name: str) -> bool:
     return name.startswith(GROUP_METRIC_PREFIXES)
 
 
+#: Group metrics where lower is better (distance to the target exposure) / higher is better.
+GROUP_LOWER_IS_BETTER = ("exposure_tv@", "exposure_kl@", "exposure_js@", "ndkl@", "max_skew@", "rsp@", "reo@")
+GROUP_HIGHER_IS_BETTER = ("min_share_ratio@", "min_skew@", "recall_min@")
+
+
+def group_metric_direction(name: str) -> Optional[str]:
+    """``"min"`` / ``"max"`` for a group metric with a better direction, ``None`` otherwise (shares, per-group recall)."""
+    if name.startswith(GROUP_LOWER_IS_BETTER):
+        return "min"
+    if name.startswith(GROUP_HIGHER_IS_BETTER):
+        return "max"
+    return None
+
+
 POSITION_WEIGHTS = ("uniform", "dcg")
 
 
