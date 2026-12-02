@@ -233,3 +233,17 @@ class TestCli:
     def test_plain_results_unchanged(self, results_dir):
         res = _results("--metric", "ndcg@10")
         assert res.exit_code == 0 and "Total: 7 run(s)" in res.output
+
+
+def test_sweep_filter_applies_to_the_tradeoff_report(results_dir, tmp_path, monkeypatch):
+    """``results --sweep X --budget …`` chooses among the sweep's runs only."""
+    from mars_rec.utils import files
+
+    sweep_dir = tmp_path / "out" / "sweeps" / "s1"
+    sweep_dir.mkdir(parents=True)
+    (sweep_dir / "sweep.json").write_text(json.dumps({"runs": [{"task_id": "Fair2"}, {"task_id": "Fair3"}]}))
+    monkeypatch.setattr(files, "OUTPUT_PATH", str(tmp_path / "out"))
+    res = _results("--sweep", "s1", "--budget", "exposure_tv@10<=0.1")
+    assert res.exit_code == 0, res.output
+    chosen = res.output.split("Chosen runs:")[1]
+    assert "Fair2" in chosen and "Fair1" not in chosen and "MMR" not in res.output

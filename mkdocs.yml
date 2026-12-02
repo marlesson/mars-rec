@@ -128,6 +128,7 @@ nav:
       - Pipeline: concepts/pipeline.md
       - Ranking evaluation: concepts/evaluation.md
       - Re-ranking: concepts/reranking.md
+      - Sweeps: concepts/sweeps.md
       - Index mapping: concepts/index-mapping.md
       - Outputs & caching: concepts/outputs.md
   - Tutorials:
@@ -161,6 +162,7 @@ nav:
           - mars_rec.export: reference/api/export.md
           - mars_rec.evaluation: reference/api/evaluation.md
           - mars_rec.selection: reference/api/selection.md
+          - mars_rec.sweep: reference/api/sweep.md
           - mars_rec.tradeoff: reference/api/tradeoff.md
           - mars_rec.stats: reference/api/stats.md
           - mars_rec.reranking: reference/api/reranking.md
