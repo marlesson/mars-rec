@@ -107,7 +107,7 @@ from mars_rec.evaluation import (
 )
 from mars_rec.filtering import AvailableItemsColumnProvider, CandidateProvider
 from mars_rec.meta_config import IOType, ProjectConfig
-from mars_rec.model.abstract import RecommenderModule
+from mars_rec.model.abstract import RecommenderModule, has_factorized_scoring
 from mars_rec.model.contract import preserved_random_state, validate_model_contract
 from mars_rec.torch.data import NoAutoCollationDataLoader, FasterBatchSampler
 from mars_rec.torch.init import lecun_normal_init, he_init
@@ -810,10 +810,15 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         "torch_compile",
         "torch_compile_params",
         "val_ranking_sample_size",
+        "ranking_scoring",
     )
 
     # Ranking validation (``monitor_metric="val_ndcg@10"`` etc.): queries ranked per epoch.
     val_ranking_sample_size: int = luigi.IntParameter(default=2000)
+    # How point-wise models are scored against the catalogue: ``auto`` uses the factorised
+    # protocol (encode_query / score_matrix) when the model has it, ``expand`` always runs
+    # forward() on every (query, item) row (debugging). Does not change the trained model.
+    ranking_scoring: str = luigi.ChoiceParameter(choices=["auto", "expand"], default="auto")
 
     # Gradient accumulation: one optimizer step every N batches (effective batch = N × batch_size).
     accumulate_grad_batches: int = luigi.IntParameter(default=1)
@@ -1049,11 +1054,16 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         with preserved_random_state():
             n = max(1, min(n_rows, len(self.train_dataset)))
             batch = default_convert(self.train_dataset[list(range(n))])
+        input_names = [c.name for c in self.project_config.input_columns]
+        item_name = self.project_config.item_column.name
         validate_model_contract(
             self.create_lightning_module(module),
             batch,
             self.loss_function,
-            input_names=[c.name for c in self.project_config.input_columns],
+            input_names=input_names,
+            item_input_index=(
+                input_names.index(item_name) if self.project_config.item_is_input and item_name in input_names else None
+            ),
         )
         logger.info("model contract OK: forward() signature, output shape for '%s', training step", self.loss_function)
 
@@ -2162,7 +2172,12 @@ class SupervisedModelTraining(TorchModelTraining):
         self, query_rows: pd.DataFrame, provider: Optional[CandidateProvider], model: Optional[nn.Module] = None
     ) -> Tuple[List[torch.Tensor], List[np.ndarray]]:
         """Score each query row against its candidates (the trained model unless ``model`` is given)."""
-        from mars_rec.inference import score_candidates_bce, score_candidates_ce, score_candidates_emb
+        from mars_rec.inference import (
+            score_candidates_bce,
+            score_candidates_ce,
+            score_candidates_emb,
+            score_candidates_factorized,
+        )
 
         per_epoch = model is not None  # validation ranking: no progress bar every epoch
         if model is None:
@@ -2181,7 +2196,38 @@ class SupervisedModelTraining(TorchModelTraining):
             return score_candidates_emb(model, **common)
         if not self.project_config.item_is_input:
             return score_candidates_ce(model, **common)
+        if self._use_factorized_scoring(model):
+            return score_candidates_factorized(model, embeddings_for_metadata=self.embeddings_for_metadata, **common)
         return score_candidates_bce(model, embeddings_for_metadata=self.embeddings_for_metadata, **common)
+
+    def _use_factorized_scoring(self, model: nn.Module) -> bool:
+        """Whether point-wise ranking can use the model's ``encode_query`` / ``score_matrix``.
+
+        Needs the protocol, ``ranking_scoring="auto"`` and no per-candidate
+        feature rewrite (those inputs depend on the item, so each candidate
+        needs its own forward pass). The reason for falling back is logged once.
+        """
+        if not has_factorized_scoring(model):
+            return False
+        reason = None
+        if self.ranking_scoring == "expand":
+            reason = "ranking_scoring='expand'"
+        else:
+            extra = self.project_config.dataset_extra_params or {}
+            rewrites = [name for name in (CANDIDATE_LOOKUP_PARAM, CANDIDATE_FN_PARAM) if extra.get(name)]
+            if rewrites:
+                reason = f"the project rewrites item-dependent inputs per candidate ({', '.join(rewrites)})"
+        if not getattr(self, "_logged_ranking_scoring", False):
+            self._logged_ranking_scoring = True
+            if reason:
+                logger.info(
+                    "Ranking: %s has encode_query/score_matrix, but %s: scoring expanded rows",
+                    type(model).__name__,
+                    reason,
+                )
+            else:
+                logger.info("Ranking: factorised scoring (%s.encode_query / score_matrix)", type(model).__name__)
+        return reason is None
 
     def _prepare_ranking_queries(self, frame: pd.DataFrame, sample_size: Optional[int], split: str, cap_param: str):
         """Queries of ``frame``, their indexed rows and the candidate pool (independent of the model)."""

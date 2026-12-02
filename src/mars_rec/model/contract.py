@@ -30,7 +30,7 @@ import contextlib
 import inspect
 import random
 import warnings
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterator, Optional, Sequence
 
 import numpy as np
 import torch
@@ -162,11 +162,64 @@ def _isolated(module: nn.Module) -> Iterator[None]:
         module.train(was_training)
 
 
+def check_factorized_scoring(
+    module: nn.Module,
+    inputs: Sequence[Any],
+    item_input_index: int,
+    input_names: Sequence[str] = (),
+    n_items: int = 4,
+    rtol: float = 1e-4,
+    atol: float = 1e-5,
+) -> None:
+    """Check ``score_matrix(encode_query(x), items)`` against ``forward()`` on rows with those items.
+
+    Scores the batch against up to ``n_items`` of its items (each row is also
+    scored against items other than its own, so an ``encode_query`` that reads
+    the item column is caught) and compares with ``forward()`` (or
+    ``recommendation_score``) on the same rows with the item replaced. Call it
+    in ``eval()`` mode.
+
+    :raises ModelContractError: when the shapes or the scores differ.
+    """
+    name = type(module).__name__
+    score_fn = getattr(module, "recommendation_score", None) or module
+    item_ids = inputs[item_input_index]
+    items = torch.unique(item_ids.reshape(-1))[:n_items]
+    try:
+        scores = module.score_matrix(module.encode_query(*inputs), items)
+    except Exception as e:
+        raise ModelContractError(
+            f"{name}.encode_query / score_matrix failed on a training batch: {type(e).__name__}: {e}\n"
+            f"Inputs:\n{_input_lines(inputs, input_names)}"
+        ) from e
+    expected_shape = (len(item_ids), len(items))
+    if not torch.is_tensor(scores) or tuple(scores.shape) != expected_shape:
+        raise ModelContractError(
+            f"{name}.score_matrix(encode_query(inputs), items) returned {_describe(scores)}; "
+            f"expected shape {expected_shape} = [batch_size, n_items]."
+        )
+    for j, item in enumerate(items):
+        swapped = list(inputs)
+        swapped[item_input_index] = torch.full_like(item_ids, int(item))
+        reference = score_fn(*swapped)
+        if reference.dim() > 1:
+            reference = reference.squeeze(-1)
+        if not torch.allclose(scores[:, j].float(), reference.float(), rtol=rtol, atol=atol):
+            diff = (scores[:, j].float() - reference.float()).abs().max().item()
+            raise ModelContractError(
+                f"{name}.score_matrix(encode_query(x), items) does not match forward() (max abs difference "
+                f"{diff:.3g} for item {int(item)}). The factorised scores must equal forward() on the row with its "
+                "item replaced, with the same sigmoid convention, and encode_query must not read the item column. "
+                "Fix them, or remove encode_query / score_matrix (or set ranking_scoring='expand')."
+            )
+
+
 def validate_model_contract(
     lightning_module: nn.Module,
     batch: Any,
     loss_function: str,
     input_names: Sequence[str] = (),
+    item_input_index: Optional[int] = None,
 ) -> None:
     """Check signature, forward pass, output shape and training step on one batch.
 
@@ -175,6 +228,8 @@ def validate_model_contract(
     :param batch: ``(inputs, targets)`` as yielded by the training data loader.
     :param loss_function: The ``loss_function`` training parameter.
     :param input_names: Column names of the inputs, in order (for the messages).
+    :param item_input_index: Position of the item column in the inputs. When given and the
+        model implements ``encode_query`` / ``score_matrix``, :func:`check_factorized_scoring` runs.
     :raises ModelContractError: describing the first check that fails.
     """
     module: nn.Module = lightning_module.module
@@ -206,3 +261,10 @@ def validate_model_contract(
             ) from e
     if not (torch.is_tensor(loss) and loss.numel() == 1):
         raise ModelContractError(f"Loss '{loss_function}' returned {_describe(loss)}; it must return a scalar tensor.")
+    if (
+        item_input_index is not None
+        and callable(getattr(module, "encode_query", None))
+        and callable(getattr(module, "score_matrix", None))
+    ):
+        with _isolated(lightning_module):
+            check_factorized_scoring(module, inputs, item_input_index, input_names)

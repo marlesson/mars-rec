@@ -15,6 +15,11 @@ import torch.nn as nn
 from mars_rec.meta_config import ProjectConfig
 
 
+def has_factorized_scoring(model: nn.Module) -> bool:
+    """Whether ``model`` implements ``encode_query`` and ``score_matrix`` (see :class:`RecommenderModule`)."""
+    return callable(getattr(model, "encode_query", None)) and callable(getattr(model, "score_matrix", None))
+
+
 class RecommenderModule(nn.Module, metaclass=abc.ABCMeta):
     """Base class shared by every recommender model in the framework.
 
@@ -32,6 +37,22 @@ class RecommenderModule(nn.Module, metaclass=abc.ABCMeta):
     The training loop calls the subclass's ``forward(*args)`` with one
     positional argument per entry in
     :attr:`ProjectConfig.input_columns`, in declaration order.
+
+    Optional factorised scoring protocol, for point-wise models whose score
+    splits into a query part and an item part (matrix factorisation,
+    two-tower, dot-product NCF, ...)::
+
+        def encode_query(self, *inputs) -> torch.Tensor: ...             # [B, ...]
+        def score_matrix(self, query, items: torch.Tensor) -> torch.Tensor: ...  # [B, n_items]
+
+    ``encode_query`` receives the same inputs as ``forward()`` and must not
+    use the item column. ``score_matrix(encode_query(x), items)[b, j]`` must
+    equal ``forward()`` on row ``b`` with its item replaced by ``items[j]``
+    (same pre/post-sigmoid convention; ``recommendation_score`` when the
+    model defines it). Full-catalogue ranking then encodes each query once
+    instead of running ``forward()`` on ``n_queries × n_items`` rows; see
+    :func:`mars_rec.inference.score_candidates_factorized`. The contract
+    check verifies the equality before training.
 
     :param project_config: The :class:`ProjectConfig` of the project
         being trained. Stored on ``self._project_config`` for

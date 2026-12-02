@@ -35,6 +35,24 @@ a **top-k recommendation** task. Training, `mars-rec evaluate` and
 scoring costs `queries × catalog` forward passes for point-wise models, and the log warns when that
 exceeds 50M pairs. The example projects use `sample_size_eval=2000`.
 
+### How candidates are scored
+
+The scores, and so the metrics, are the same on every path. Only the cost differs:
+
+| Model | Path | Cost |
+|---|---|---|
+| Embedding loss (`infonce`, …) with `get_target_emb` | [`score_candidates_emb`][mars_rec.inference.score_candidates_emb] | One `forward()` per query, then dot products |
+| `item_is_input=False` (`ce` / `nll`) | [`score_candidates_ce`][mars_rec.inference.score_candidates_ce] | One `forward()` per query: `[B, n_items]` logits |
+| Point-wise with [`encode_query` / `score_matrix`](models.md#factorised-scoring) | [`score_candidates_factorized`][mars_rec.inference.score_candidates_factorized] | `encode_query` once per query, `score_matrix` over the catalogue in item chunks |
+| Other point-wise models | [`score_candidates_bce`][mars_rec.inference.score_candidates_bce] | `forward()` on one expanded row per (query, candidate) |
+
+The factorised path is skipped, and the reason logged, when the project rewrites item-dependent
+inputs per candidate (`candidate_feature_lookup` / `candidate_feature_fn`) or when
+`ranking_scoring="expand"` forces the expanded rows (for debugging). It also serves the per-epoch
+validation ranking (`monitor_metric="val_ndcg@10"`) and `mars-rec predict`, which then ranks the whole
+catalogue for each input row. On the synthetic matrix factorisation (32 factors, CPU), 2000 queries
+× 10,000 items take 2.8 s expanded and 0.05 s factorised.
+
 ## Metrics
 
 All metrics are reported at `k ∈ {5, 10, 20}`. For a query, `R` is its relevant set and `hits` are

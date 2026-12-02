@@ -201,6 +201,8 @@ def forward(self, user_ids, item_ids):
     return torch.sigmoid(score).squeeze(-1)  # [batch, 1] → [batch]
 ```
 
+Point-wise models can implement the optional factorised scoring protocol, `encode_query(*inputs)` plus `score_matrix(query, items) -> [B, n_items]` (`model/abstract.py::has_factorized_scoring`; reference: `examples/synthetic/model.py`). Full-catalogue ranking (test evaluation, `val_<ranking metric>` per epoch, `mars-rec predict`) then goes through `inference.score_candidates_factorized` instead of expanding `n_queries × n_items` rows. Dispatch: `SupervisedModelTraining._use_factorized_scoring`. It falls back when the project has `candidate_feature_lookup`/`candidate_feature_fn` or `ranking_scoring="expand"` (ID-neutral at `auto`). `contract.py::check_factorized_scoring` checks the scores equal `forward()` with the item swapped.
+
 For CE-based next-item prediction, return logits without squeezing:
 
 ```python
