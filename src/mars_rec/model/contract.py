@@ -30,7 +30,7 @@ import contextlib
 import inspect
 import random
 import warnings
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -131,6 +131,34 @@ def check_output_shape(output: Any, target: torch.Tensor, loss_function: str) ->
         raise ModelContractError(f"forward() returned shape {shape} for a batch of {batch} rows.")
 
 
+def check_validation_loss(module: nn.Module, loss_function: str, monitors: Mapping[str, str]) -> None:
+    """Refuse to select epochs by a ``val_loss`` that a ``dummy``-loss model does not have.
+
+    With ``loss_function="dummy"`` the model returns its own loss from
+    ``forward()`` in training mode, but scores in ``eval()`` mode, so there
+    is no validation loss unless the model defines ``compute_loss(inputs,
+    targets)``.
+
+    :param module: The recommender.
+    :param loss_function: The ``loss_function`` training parameter.
+    :param monitors: Setting name → the metric it monitors (``monitor_metric``,
+        the ``reduce_on_plateau`` scheduler's ``monitor``).
+    :raises ModelContractError: when one of them is ``val_loss``.
+    """
+    if loss_function != "dummy" or callable(getattr(module, "compute_loss", None)):
+        return
+    using = [f"{name}={metric!r}" for name, metric in monitors.items() if metric == "val_loss"]
+    if using:
+        raise ModelContractError(
+            f"loss_function='dummy' and {type(module).__name__} has no compute_loss(): forward() returns scores "
+            f"in eval() mode, so there is no validation loss, but {', '.join(using)} depends on it. Either:\n"
+            f"  - define compute_loss(self, inputs, targets) on {type(module).__name__}: it becomes the loss for "
+            f"training and validation;\n"
+            f"  - select epochs by validation ranking: monitor_metric='val_ndcg@10', monitor_mode='max';\n"
+            f"  - or by the training loss: monitor_metric='loss'."
+        )
+
+
 @contextlib.contextmanager
 def preserved_random_state() -> Iterator[None]:
     """Restore the ``random``, numpy and torch (CPU) generators on exit.
@@ -182,6 +210,7 @@ def validate_model_contract(
     inputs = tuple(inputs) if isinstance(inputs, (list, tuple)) else (inputs,)
     target = targets[0] if isinstance(targets, (list, tuple)) else targets
     name = type(module).__name__
+    stage = "training"
 
     check_forward_signature(module, len(inputs), input_names)
 
@@ -198,9 +227,12 @@ def validate_model_contract(
 
         try:
             loss = lightning_module._shared_step(batch, "train")
+            if callable(getattr(module, "compute_loss", None)):
+                stage = "validation"
+                lightning_module._shared_step(batch, "val")
         except Exception as e:
             raise ModelContractError(
-                f"The training step failed with loss '{loss_function}': {type(e).__name__}: {e}\n"
+                f"The {stage} step failed with loss '{loss_function}': {type(e).__name__}: {e}\n"
                 f"forward() returned {_describe(output)}; target is {_describe(target)}.\n"
                 f"Inputs:\n{_input_lines(inputs, input_names)}"
             ) from e

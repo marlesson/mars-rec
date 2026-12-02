@@ -40,7 +40,7 @@ MARS-Rec is a framework for training deep learning models for recommendation sys
 ```
 src/mars_rec/          # Framework source code (the only installable package)
   meta_config.py            # ProjectConfig, Column, IOType — central definitions
-  cli.py                    # CLI (Click): "run supervised", "run data", "list", "results", "predict", "evaluate", "export", "visualize"
+  cli.py                    # CLI (Click): "run supervised", "run data", "task-id", "list", "results", "predict", "evaluate", "export", "visualize"
   run_config.py             # Run files (.toml/.yaml/.json) → validated task params / Luigi config section (`run supervised --config`)
   filtering.py              # CandidateProvider / CandidateFilter — inference-time candidate pools
   inference.py              # Standalone inference + evaluation (run_inference, run_evaluate)
@@ -187,7 +187,8 @@ The expected `forward()` output depends on the loss function:
 | `bce`, `implicit_feedback_bce` | `[batch_size]` | Probabilities (apply `sigmoid` in the model) |
 | `bce_logits`, `bce_logits_smooth`, `focal_loss` | `[batch_size]` | Raw logits (in `_LOGIT_LOSSES`; metrics get `sigmoid(score)`) |
 | `bpr`, `ranknet`, `lambdarank` | `[batch_size]` | Raw logits; pairwise/listwise over the batch |
-| `mse`, `dummy` | `[batch_size]` | One score per row |
+| `mse` | `[batch_size]` | One score per row |
+| `dummy` | scores `[batch_size]` in `eval()` | Self-loss model: `compute_loss(inputs, targets)` is the train **and** val loss (val seeded per batch from `seed`, RNG-restored). Without the hook `val_loss` is not logged and `monitor_metric=val_loss` raises `ModelContractError` |
 | `ce`, `nll` | `[batch_size, n_items]` | Scores over the item vocabulary (next-item / sequence models) |
 | `infonce`, `cosine_similarity`, `hardneg_infonce` | embeddings | `EmbeddingRecommenderLightningModule` |
 
@@ -236,11 +237,12 @@ Luigi marks tasks as DONE based on the existence of output files. For `Supervise
 
 ### 7. CLI commands
 
-The CLI exposes eight commands rooted at `mars-rec`:
+The CLI exposes nine commands rooted at `mars-rec`:
 
 | Command | Purpose |
 |---|---|
 | `run supervised [--no-cache] [--config run.toml] [--seeds 1,2,3]` | Full training pipeline (data prep + train + eval). `--no-cache` calls `task.invalidate_cache()` to force re-execution. `--seeds` runs one run per seed (sequential, stops at the first failure; not combinable with `--seed`). `--config` reads the parameters from a run file (`run_config.py`): it is validated against the task (unknown keys and bad values fail with the parameter name), written as the task's section of a temporary Luigi config, and command-line flags override it. Same `task_id` as the equivalent flags. |
+| `task-id [--config run.toml] [--json] [flags]` | Print the `task_id` `run supervised` would use for the same `--task-class` / `--config` / flags, without running anything (`cli.py::_build_task`, Luigi's own command-line parser, also used by `--no-cache`). `--json` adds `task_dir` and `complete` (`_SUCCESS`). |
 | `run data <module> <Task>` | Run an arbitrary Luigi task (e.g. just the data preparation). |
 | `list [--project] [--limit]` | List executed runs (date, project, model, epochs, task_id). |
 | `results [--project] [--metric] [--sort-by] [--params] [--limit] [--group-seeds]` | Compare metrics across runs; reads `params.json` + `history.csv` + `metadata.json`. Epoch metrics (including `val_<ranking metric>` columns when training monitored one) are those of the best epoch (`metadata.json` `history.best_metrics`, else `monitor_metric`/`monitor_mode` over `history.csv`), not the last. `--group-seeds` merges runs whose params differ only in `seed` into `mean ± std` rows with `n_seeds`. |
@@ -280,7 +282,7 @@ All `list/results` lookups read `output/models/SupervisedModelTraining/results/<
 2. Register it in `METRIC_REGISTRY` (same file) — the registry key is the name used in the `metrics` list
 
 These are per-batch training / validation metrics. Offline top-k ranking metrics (computed after
-training) live in `src/mars_rec/evaluation.py::compute_ranking_metrics`; add them there, with a
+training) live in `src/mars_rec/evaluation.py::compute_ranking_metrics` (item-group exposure fairness: `compute_group_exposure_metrics` + `ItemGroups`, enabled by the ID-neutral `ranking_item_group_column` / `ranking_group_target` / `ranking_group_position_weight` parameters, plotted to `eval/test/plots/group_exposure.png` and kept out of `ranking_metrics.png` via `is_group_metric`); add them there, with a
 hand-computed test in `tests/test_evaluation.py`, and list them in `ranking_metric_names`.
 
 ### Adding a training parameter
