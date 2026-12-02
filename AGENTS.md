@@ -53,7 +53,7 @@ src/mars_rec/          # Framework source code (the only installable package)
   luigi.cfg                 # Default Luigi configuration
   data/
     dataset.py              # PyTorch Datasets: InteractionsDataset, InteractionsWithNegativeSamplingDataset (the shared negative loop) + one shortcut class per sampler
-    negative_sampling.py    # NegativeSampler strategies (uniform, popularity, DNS, ..., MixtureNegativeSampler): only *which item* fills a negative slot
+    negative_sampling.py    # NegativeSampler strategies (uniform, popularity, DNS, FairNeg, ..., MixtureNegativeSampler): only *which item* fills a negative slot. Hooks: set_model (DNS), set_epoch, observe (training feedback, `wants_feedback`), required_columns
     candidate_features.py   # Per-candidate feature rewrite (lookup + hook), shared by samplers/eval/inference
     task.py                 # BasePrepareDataFrames — Luigi task for train/val/test split
     utils.py                # DownloadDataset helper
@@ -335,7 +335,7 @@ Pages (https://marlesson.github.io/mars-rec/) while the `DOCS_DEPLOY` repository
 | `simulation/training.py` | **High** | Full training pipeline + `run_evaluate`. ~2.4k lines. Changes can break the entire flow. |
 | `meta_config.py` | **High** | Central contract. Changes affect all projects and the dataset/training. |
 | `inference.py` | **High** | Standalone inference + evaluation. Must stay aligned with training's preprocessing/index_mapping. |
-| `data/dataset.py`, `data/negative_sampling.py` | **Medium** | Dataset classes and negative samplers used by every project. Changes to `__getitem__` or a sampler's draws affect training: `tests/test_negative_sampler_parity.py` pins every sampler's batches (regenerate `tests/_fixtures/negative_sampler_golden.json` only for an intended change). |
+| `data/dataset.py`, `data/negative_sampling.py` | **Medium** | Dataset classes and negative samplers used by every project. Changes to `__getitem__` or a sampler's draws affect training: `tests/test_negative_sampler_parity.py` pins every sampler's batches (new samplers add their own golden entry without regenerating the others) (regenerate `tests/_fixtures/negative_sampler_golden.json` only for an intended change). |
 | `data/task.py` | **Medium** | Data split and preparation. Changes alter how data is divided. |
 | `utils/index_mapping.py` | **Medium** | Index mapping. Errors here cause embedding lookup failures. |
 | `cli.py` | **Low** | Thin Click wrappers around `run_inference` / `run_evaluate` / Luigi. |

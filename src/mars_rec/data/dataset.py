@@ -48,6 +48,7 @@ from mars_rec.data.negative_sampling import (  # noqa: F401  (helpers re-exporte
     CurriculumNegativeSampler,
     DynamicNegativeSampler,
     EmbeddingNeighborNegativeSampler,
+    GroupFairNegativeSampler,
     HardNegativeColumnSampler,
     MixedDynamicUniformNegativeSampler,
     MixedHardNegativeSampler,
@@ -519,6 +520,15 @@ class InteractionsWithNegativeSamplingDataset(InteractionsDataset):
         """Called by the training loop at the start of every epoch (curriculum)."""
         self._sampler.set_epoch(epoch)
 
+    @property
+    def wants_feedback(self) -> bool:
+        """Whether the sampler adapts to the training loss (see :meth:`observe`)."""
+        return bool(getattr(self._sampler, "wants_feedback", False))
+
+    def observe(self, item_idx: np.ndarray, per_row_loss: np.ndarray, is_negative: np.ndarray) -> None:
+        """Forward a training step's per-row losses to the sampler (FairNeg)."""
+        self._sampler.observe(item_idx, per_row_loss, is_negative)
+
     def __len__(self) -> int:
         n = super().__len__()
         return n + int((1 / (1 - self._negative_proportion) - 1) * n)
@@ -948,6 +958,50 @@ class InteractionsWithMixedHardNegativeDataset(InteractionsWithNegativeSamplingD
                 smoothing_factor,
                 popularity_column,
                 top_k_use,
+            ),
+            **kwargs,
+        )
+
+
+class InteractionsWithGroupFairNegativeSamplingDataset(InteractionsWithNegativeSamplingDataset):
+    """Group-fair adaptive negatives, FairNeg (:class:`~mars_rec.data.negative_sampling.GroupFairNegativeSampler`).
+
+    Train with ``generator_workers=0``: the sampler adapts to the training loss
+    in the main process.
+    """
+
+    def __init__(
+        self,
+        data_frame,
+        embeddings_for_metadata,
+        project_config,
+        index_mapping,
+        negative_proportion=0.8,
+        group_column="item_group",
+        beta=0.5,
+        alpha=0.1,
+        gamma=0.9,
+        corpus_size=16,
+        update_every=1,
+        temperature=1.0,
+        *args,
+        **kwargs,
+    ):
+        super().__init__(
+            data_frame,
+            embeddings_for_metadata,
+            project_config,
+            index_mapping,
+            negative_proportion,
+            *args,
+            sampler=GroupFairNegativeSampler(
+                group_column,
+                beta=beta,
+                alpha=alpha,
+                gamma=gamma,
+                corpus_size=corpus_size,
+                update_every=update_every,
+                temperature=temperature,
             ),
             **kwargs,
         )

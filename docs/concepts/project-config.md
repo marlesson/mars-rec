@@ -115,13 +115,66 @@ ProjectConfig(
 | `CandidateProviderDynamicNegativeSampler` | DNS over candidates drawn from a `CandidateProvider` pool | `InteractionsWithDynamicNegativeMiningCandidateProviderDataset` |
 | `MixedDynamicUniformNegativeSampler` | Per-slot mix of uniform and DNS negatives | `InteractionsWithMixedDnsUniformDataset` |
 | `MixedHardNegativeSampler` | Neighbours / popularity / uniform with per-source ratios | `InteractionsWithMixedHardNegativeDataset` |
+| `GroupFairNegativeSampler` | FairNeg: item groups sampled less as negatives when the model serves them worse, mixed with model-scored hard negatives (see [below](#group-fair-negative-sampling-fairneg)) | `InteractionsWithGroupFairNegativeSamplingDataset` |
 | `MixtureNegativeSampler` | Any samplers, each slot drawn from one by weight | — |
 
 The shortcut classes keep their constructor arguments, which go in `dataset_extra_params` as before.
 Each dataset (train, validation, test) works on its own copy of the sampler. The training task
 gives DNS samplers the live model (`DynamicNegativeMiningCallback`) and tells every sampler the
-current epoch (`NegativeSamplerEpochCallback`). To write your own strategy, subclass `NegativeSampler`
-(see [Extending](../guides/extending.md#adding-a-negative-sampling-strategy)).
+current epoch (`NegativeSamplerEpochCallback`). Samplers that adapt to the training loss get every
+training step's per-row losses (`NegativeSamplerFeedbackCallback`, see below). To write your own
+strategy, subclass `NegativeSampler` (see
+[Extending](../guides/extending.md#adding-a-negative-sampling-strategy)).
+
+#### Group-fair negative sampling (FairNeg)
+
+[`GroupFairNegativeSampler`][mars_rec.data.negative_sampling.GroupFairNegativeSampler] implements
+FairNeg (Chen et al., *Fairly Adaptive Negative Sampling for Recommendations*, WWW 2023). Items belong
+to groups through a column of the interactions (genre, provider, popularity tier, ...). The sampler
+keeps a sampling distribution `p` over the groups and adapts it during training. A group whose positive
+interactions have a higher training loss is one the model serves worse, so it becomes **less** likely
+to fill a negative slot and the model stops pushing its items down as often:
+
+```text
+L_g  = moving average of the loss of group g's positive rows   (momentum gamma)
+v    = gamma * v + alpha * (L - mean(L))                       every update_every steps
+p    = normalise(max(p - v, min_prob))
+```
+
+Each negative slot draws a corpus of `corpus_size` uniform candidates. It never draws the slot's
+positive or a reserved index. It then picks one with
+`P(i) = beta * fair(i) + (1 - beta) * hard(i)`, where:
+
+- `fair(i) ∝ p_g(i) / (|g(i)| + 1)`;
+- `hard(i)` is the softmax of the live model's score over the corpus (divided by `temperature`), as in
+  DNS.
+
+`beta=1` uses the fair part only and does not need the model.
+
+```python
+ProjectConfig(
+    ...,
+    dataset_class=InteractionsWithGroupFairNegativeSamplingDataset,
+    dataset_extra_params={"group_column": "genre", "beta": 0.5, "alpha": 0.1},
+)
+# or, combined with other strategies:
+dataset_extra_params={"sampler": MixtureNegativeSampler([
+    (GroupFairNegativeSampler("genre", beta=0.5), 0.7),
+    (UniformNegativeSampler(), 0.3),
+])}
+```
+
+The group column is read from the split files along with the `ProjectConfig` columns; samplers
+declare such columns with `required_columns()`. The first value seen for an item is its group, and
+items without one share an extra `<none>` group.
+
+The feedback channel is generic. A sampler with `wants_feedback = True` gets
+`observe(item_idx, per_row_loss, is_negative)` after every training step, from
+`NegativeSamplerFeedbackCallback`. The per-row losses are computed once, with `reduction="none"`.
+Only point-wise losses (`bce`, `bce_logits`, `mse`, `focal_loss`, ...) give per-row values;
+pairwise / listwise losses give no feedback, and a warning says so. The sampler state lives in the
+main process, so training refuses `generator_workers > 0` for such samplers. Data-loader workers
+would sample from copies that never see the feedback.
 
 ### Other dataset classes
 

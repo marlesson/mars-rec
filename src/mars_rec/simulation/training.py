@@ -426,9 +426,18 @@ class _BaseModelTraining(luigi.Task, metaclass=abc.ABCMeta):
         # session_id / user_id / etc. survive the read; transform_with_indexing
         # ignores columns it does not own, so extras pass through unchanged.
         sample_keys = list(getattr(self.project_config, "sample_keys_columns", None) or [])
-        for c in sample_keys:
+        for c in sample_keys + self._sampler_columns():
             if c not in columns:
                 columns.append(c)
+        return columns
+
+    def _sampler_columns(self) -> List[str]:
+        """Extra columns the project's negative sampler reads (``NegativeSampler.required_columns``)."""
+        extra = self.project_config.dataset_extra_params or {}
+        sampler = extra.get("sampler")
+        columns = list(sampler.required_columns()) if callable(getattr(sampler, "required_columns", None)) else []
+        if extra.get("group_column"):  # InteractionsWithGroupFairNegativeSamplingDataset
+            columns.append(str(extra["group_column"]))
         return columns
 
     def _read_split_csv(self, path: str) -> pd.DataFrame:
@@ -443,7 +452,7 @@ class _BaseModelTraining(luigi.Task, metaclass=abc.ABCMeta):
         if missing:
             raise ValueError(
                 f"{os.path.basename(path)} lacks column(s) {missing} that project '{self.project}' declares "
-                f"(user/item/output/other_input/metadata/available_items/sample_keys columns). "
+                f"(user/item/output/other_input/metadata/available_items/sample_keys/negative sampler columns). "
                 f"The file has: {header}. Fix the ProjectConfig column names or the data-preparation task "
                 f"(re-run it with --no-cache after changing it)."
             )
@@ -1467,6 +1476,16 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
             from mars_rec.torch.callbacks import RankingValidationCallback
 
             callbacks.append(RankingValidationCallback(self._validation_ranking_metrics))
+        # Samplers that adapt to the training loss (FairNeg) get every step's per-row losses.
+        if getattr(train_dataset, "wants_feedback", False):
+            from mars_rec.torch.callbacks import NegativeSamplerFeedbackCallback
+
+            if self.generator_workers > 0:
+                raise ValueError(
+                    f"{type(train_dataset.sampler).__name__} adapts to the training loss in the main process: "
+                    f"set generator_workers=0 (got {self.generator_workers})"
+                )
+            callbacks.append(NegativeSamplerFeedbackCallback())
         # Epoch-dependent samplers (curriculum) are told the epoch.
         if callable(getattr(train_dataset, "set_epoch", None)):
             from mars_rec.torch.callbacks import NegativeSamplerEpochCallback

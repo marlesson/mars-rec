@@ -69,6 +69,7 @@ def _df() -> pd.DataFrame:
             "popularity": rng.integers(1, 50, size=N_ROWS).astype(float),
             "hard_negatives": [[int(x) for x in rng.choice(ITEMS, size=3, replace=False)] for _ in range(N_ROWS)],
             "available_items": [[int(x) for x in rng.choice(ITEMS, size=6, replace=False)] for _ in range(N_ROWS)],
+            "item_group": [f"g{item % 3}" for item in items],
         }
     )
 
@@ -181,6 +182,14 @@ CASES: Dict[str, Callable[[str], Any]] = {
     ),
     "mixed_hard": lambda tmp: D.InteractionsWithMixedHardNegativeDataset(
         _df(), None, _config(), _index_mapping(), negative_proportion=0.5, neighbors_path=_neighbors_path(tmp)
+    ),
+    "group_fair": lambda tmp: D.InteractionsWithGroupFairNegativeSamplingDataset(
+        _df(), None, _config(), _index_mapping(), negative_proportion=0.5, group_column="item_group", beta=1.0
+    ),
+    "group_fair_hard": lambda tmp: _dns(
+        D.InteractionsWithGroupFairNegativeSamplingDataset(
+            _df(), None, _config(), _index_mapping(), negative_proportion=0.5, group_column="item_group", corpus_size=4
+        )
     ),
 }
 
