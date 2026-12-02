@@ -309,5 +309,62 @@ mars-rec run supervised ... --ranking-item-group-column provider \
   `training/plot_history.png` (dotted bound lines) and `mars-rec results` all use the same rule.
 - The parameter is left out of the `task_id` while it is empty.
 
+## Trade-off reporting across runs
+
+With exposure or diversity metrics, comparing methods means comparing **trade-offs**. Typical
+questions are "which method has the best NDCG@10 at exposure TV ≤ 0.1?" and "which runs does no
+other run beat on both NDCG@10 and TV?". `mars-rec results` answers both from the existing
+artifacts, without re-running anything.
+
+The choice is made on the **validation** split and the chosen runs are reported on **test**.
+Choosing on test numbers overfits the test split. The validation values are the per-epoch
+`val_<metric>` of the kept epoch: train with a `val_<metric>` monitor, a `monitor_constraint` or a
+`ranking_item_group_column`, so the validation split is ranked every epoch. If an
+`eval/val/metrics.json` exists, its `ranking_metrics` are used as a fallback. Runs without
+validation values are left out, with a note. `--select-on test` is allowed, but it is labelled as
+optimistic in the output.
+
+**Budgets.** For each group, the run with the best `--objective` among the runs that meet each bound
+on validation:
+
+```bash
+mars-rec results --project fair --budget 'exposure_tv@10<=0.2,0.1,0.05' \
+  --objective ndcg@10:max --group-by recommender_module_class
+```
+
+```
+Best ndcg@10 (max) per group under exposure_tv@10 budgets, chosen on val; cells: test ndcg@10 (test exposure_tv@10). — = no run meets the budget on val.
+                                <=0.2                           <=0.1                          <=0.05
+group
+Base                                —                               —                               —
+Fair   0.2800 (exposure_tv@10 0.1600)  0.2900 (exposure_tv@10 0.1200)  0.2600 (exposure_tv@10 0.0400)
+MMR    0.2700 (exposure_tv@10 0.0800)                               —                               —
+```
+
+Each cell holds the chosen run's **test** objective and its **test** constraint value. A run chosen
+on validation can break the bound on test, as `Fair` does at `<=0.1` above, and the cell shows that
+as is. A budget that no run meets on validation is `—`; it is never relaxed. The table is followed by
+the chosen task ids.
+
+**Pareto front.** The runs that no other run beats on every objective, on the validation split,
+sorted by the first objective:
+
+```bash
+mars-rec results --pareto ndcg@10:max,exposure_tv@10:min --plot pareto.png
+```
+
+`--plot` draws the first two objectives: every run coloured by its group, with the front ringed and
+joined.
+
+Options shared by both reports:
+
+- `--group-by KEY` makes one selection per group. `KEY` is a params key, also looked up inside
+  `recommender_extra_params`. Alternatively `re:<pattern>` is matched on the run label
+  `<model class> <extra params as JSON>`, and the group is the first capture group (or the whole
+  match). The default groups by model class.
+- `--group-seeds` averages runs that differ only in `seed` before choosing. Cells then show
+  `mean ± std` over the seeds.
+- The functions are in [`mars_rec.tradeoff`][mars_rec.tradeoff].
+
 [sampled]: https://research.google/pubs/on-sampled-metrics-for-item-recommendation/
 [beyond]: https://research.ucc.ie/en/publications/diversity-serendipity-novelty-and-coverage-a-survey-and-empirical/
