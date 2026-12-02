@@ -108,7 +108,7 @@ from mars_rec.evaluation import (
 from mars_rec.filtering import AvailableItemsColumnProvider, CandidateProvider
 from mars_rec.meta_config import IOType, ProjectConfig
 from mars_rec.model.abstract import RecommenderModule
-from mars_rec.model.contract import preserved_random_state, validate_model_contract
+from mars_rec.model.contract import check_validation_loss, preserved_random_state, validate_model_contract
 from mars_rec.torch.data import NoAutoCollationDataLoader, FasterBatchSampler
 from mars_rec.torch.init import lecun_normal_init, he_init
 from mars_rec.torch.lightning_module import (
@@ -1046,6 +1046,10 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
 
         :raises mars_rec.model.contract.ModelContractError: describing the mismatch.
         """
+        monitors = {"monitor_metric": self.monitor_metric}
+        if self.lr_scheduler == "reduce_on_plateau":
+            monitors["lr_scheduler_params.monitor"] = dict(self.lr_scheduler_params or {}).get("monitor", "val_loss")
+        check_validation_loss(module, self.loss_function, monitors)
         with preserved_random_state():
             n = max(1, min(n_rows, len(self.train_dataset)))
             batch = default_convert(self.train_dataset[list(range(n))])
@@ -1345,6 +1349,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
             self.metrics,
             loss_name=self.loss_function,
             lr_scheduler_config=lr_scheduler_config,
+            val_seed=self.seed,
         )
 
     def create_trainer(self, log_every_n_steps: int = 50) -> pl.Trainer:
