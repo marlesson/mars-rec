@@ -157,6 +157,9 @@ split has a single class, since it is undefined there.
 `--reranker module.Class --reranker-params '{…}'` evaluates the lists of a
 [reranker](../concepts/reranking.md) (diversity, exposure fairness) applied to the model's top
 `--rerank-depth` candidates. It writes to `eval/rerank-<ClassName>/` and leaves `metadata.json` alone.
+`--reranker-grid grid.toml [--select 'ndcg@10:max' --constraint '…']` evaluates many configurations
+with one scoring pass per split, and can pick one per family on the validation split
+([grids](../concepts/reranking.md#grids-and-validation-based-selection)).
 `predict` takes the same options.
 
 ## Exporting for serving: `mars-rec export`
