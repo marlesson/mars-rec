@@ -56,6 +56,20 @@ need nothing extra. `examples/synthetic/run.toml` is a complete example.
     The run's `task_id` is a hash of these values. Changing any of them, `observation` included,
     produces a new run directory. See [Outputs & caching](../concepts/outputs.md).
 
+To get that id without running anything (e.g. in a script that drives a sweep and then reads
+`output/models/SupervisedModelTraining/results/<task_id>/`), use `mars-rec task-id`. It takes the same
+`--task-class`, `--config` and flags as `run supervised` and resolves them the same way:
+
+```bash
+mars-rec task-id --config run.toml --seed 7
+# SupervisedModelTraining____256____983caffa2e
+mars-rec task-id --config run.toml --seed 7 --json
+# {"task_id": "...", "task_family": "SupervisedModelTraining", "task_dir": "output/models/...", "complete": false}
+```
+
+`complete` is `true` once the run has written its `_SUCCESS` marker. The command creates no directory
+and does not start Luigi.
+
 ## Project and model
 
 | Parameter | Default | Description |
