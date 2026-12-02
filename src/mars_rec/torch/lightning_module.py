@@ -205,12 +205,14 @@ class RecommenderLightningModule(pl.LightningModule):
 
         Computes the loss once with ``reduction="none"`` and reduces it the way
         the loss would (mean / sum). Only point-wise losses (:data:`_PER_ROW_LOSSES`)
-        have per-row values; the others (pairwise / listwise / custom) are computed
-        normally and leave ``last_per_row_loss`` as ``None``.
+        and paired pairwise losses (``group_size`` set: a positive gets the mean of
+        its pairs, a negative its pair's loss) have per-row values; the others are
+        computed normally and leave ``last_per_row_loss`` as ``None``.
         """
         reduction = getattr(self.loss_fn, "reduction", None)
         self.last_per_row_loss = None
-        if reduction not in ("mean", "sum") or self._loss_name not in _PER_ROW_LOSSES:
+        paired = bool(getattr(self.loss_fn, "group_size", None))  # paired pairwise loss: one value per row
+        if reduction not in ("mean", "sum") or (self._loss_name not in _PER_ROW_LOSSES and not paired):
             return self.loss_fn(preds, target)
         self.loss_fn.reduction = "none"
         try:
