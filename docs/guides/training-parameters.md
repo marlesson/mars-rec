@@ -173,7 +173,9 @@ directory. The run is mirrored to `<uri>/<task_id>/` after every epoch, restored
 | `split_seed` / `min_user_interactions` | `-1` / `3` | `per_user_ratio`: shuffle seed (`-1` uses `seed`); users with fewer rows stay in train (also `per_user_time`) |
 | `n_test_per_user` / `n_val_per_user` | `1` / `1` | `per_user_time`: last rows of each user for test / validation |
 | `val_start` / `test_start` | `""` | `date`: boundaries (numbers or ISO dates) on `timestamp_property` |
-| `negative_proportion` | `0.0` | Negatives sampled per positive by the dataset class |
+| `negative_proportion` | `0.0` | Share of sampled negatives in the epoch (negative-sampling dataset classes, `negative_pairing="random"`) |
+| `negative_pairing` | `random` | `random`: negatives built on random interaction rows (usually other users). `paired`: each positive is followed by `negatives_per_positive` negatives on its own row, in whole-group batches, so `bpr` / `ranknet` / `lambdarank` pair per user. See [Pairwise losses](../concepts/models.md#pairwise-losses-and-paired-negatives). Not part of the `task_id` while `random` |
+| `negatives_per_positive` | `1` | Negatives per positive with `negative_pairing="paired"`. Not part of the `task_id` while `1` |
 | `sampling_strategy` | `none` | `none`, `oversample` (add rows drawn with replacement until classes reach the majority size), `undersample` (keep a random subset down to the minority size) |
 | `balance_fields` | `[]` | Columns to balance on (defaults to `ProjectConfig.default_balance_fields`) |
 | `sampling_proportions` | `{}` | Per-class target proportions, as `{field: {class: proportion}}`. Class keys may be JSON strings (`{"label": {"0": 0.25, "1": 0.75}}`); classes left out are not resampled |

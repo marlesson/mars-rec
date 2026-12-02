@@ -23,6 +23,7 @@ class FasterBatchSampler(Sampler):
         drop_last: bool = False,
         shuffle: bool = False,
         sample_weights: Optional[torch.Tensor] = None,
+        group_size: int = 1,
     ):
         """Batched sampler that returns lists of indices.
 
@@ -33,6 +34,13 @@ class FasterBatchSampler(Sampler):
         sub-cohort dominates and we want the model to see another
         cohort more often (e.g. matching a leaderboard regime).
         ``sample_weights`` overrides ``shuffle``.
+
+        ``group_size > 1`` keeps groups of ``group_size`` consecutive indices
+        together (a positive and its paired negatives, see
+        ``InteractionsWithNegativeSamplingDataset(negative_pairing="paired")``):
+        shuffling permutes whole groups, keeping each group's order, and the
+        batch size is rounded down to a multiple of ``group_size`` (at least one
+        group). ``sample_weights`` cannot be combined with it.
         """
         super().__init__()
         self.data_source = data_source
@@ -51,6 +59,15 @@ class FasterBatchSampler(Sampler):
             if float(sample_weights.sum()) <= 0:
                 raise ValueError("sample_weights must sum to a positive value")
         self.sample_weights = sample_weights
+        self.group_size = int(group_size)
+        if self.group_size < 1:
+            raise ValueError(f"group_size must be >= 1, got {group_size}")
+        if self.group_size > 1:
+            if sample_weights is not None:
+                raise ValueError("sample_weights cannot be combined with group_size > 1 (paired negatives)")
+            if len(data_source) % self.group_size:
+                raise ValueError(f"len(data_source)={len(data_source)} is not a multiple of group_size={group_size}")
+            self.batch_size = max(self.group_size, (batch_size // self.group_size) * self.group_size)
 
     @property
     def num_samples(self):
@@ -73,6 +90,9 @@ class FasterBatchSampler(Sampler):
                 self.num_samples,
                 replacement=True,
             ).tolist()
+        elif self.shuffle and self.group_size > 1:
+            groups = torch.randperm(self.num_samples // self.group_size)
+            iter_list = (groups.unsqueeze(1) * self.group_size + torch.arange(self.group_size)).reshape(-1).tolist()
         elif self.shuffle:
             iter_list = torch.randperm(self.num_samples).tolist()
         else:

@@ -188,7 +188,7 @@ The expected `forward()` output depends on the loss function:
 |---|---|---|
 | `bce`, `implicit_feedback_bce` | `[batch_size]` | Probabilities (apply `sigmoid` in the model) |
 | `bce_logits`, `bce_logits_smooth`, `focal_loss` | `[batch_size]` | Raw logits (in `_LOGIT_LOSSES`; metrics get `sigmoid(score)`) |
-| `bpr`, `ranknet`, `lambdarank` | `[batch_size]` | Raw logits; pairwise/listwise over the batch |
+| `bpr`, `ranknet`, `lambdarank` | `[batch_size]` | Raw logits; pairwise/listwise. Per-user only with `negative_pairing="paired"` (each positive followed by its own negatives, whole-group batches via `FasterBatchSampler(group_size=)`, the loss's `group_size` set by training); the default `random` layout pairs across users |
 | `mse` | `[batch_size]` | One score per row |
 | `dummy` | scores `[batch_size]` in `eval()` | Self-loss model: `compute_loss(inputs, targets)` is the train **and** val loss (val seeded per batch from `seed`, RNG-restored). Without the hook `val_loss` is not logged and `monitor_metric=val_loss` raises `ModelContractError` |
 | `ce`, `nll` | `[batch_size, n_items]` | Scores over the item vocabulary (next-item / sequence models) |

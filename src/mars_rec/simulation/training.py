@@ -698,6 +698,7 @@ class _BaseModelTraining(luigi.Task, metaclass=abc.ABCMeta):
                 index_mapping=self.index_mapping,
                 negative_proportion=self.negative_proportion,
                 data_key=TRAIN_DATA,
+                **self._pairing_kwargs(),
                 **self.project_config.dataset_extra_params,
             )
         return self._train_dataset
@@ -712,6 +713,7 @@ class _BaseModelTraining(luigi.Task, metaclass=abc.ABCMeta):
                 index_mapping=self.index_mapping,
                 negative_proportion=self.negative_proportion,
                 data_key=VAL_DATA,
+                **self._pairing_kwargs(),
                 **self.project_config.dataset_extra_params,
             )
         return self._val_dataset
@@ -924,7 +926,16 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         "ranking_group_target",
         "ranking_group_position_weight",
         "monitor_constraint",
+        "negative_pairing",
+        "negatives_per_positive",
     ) + SPLIT_STRATEGY_PARAMS
+
+    # Negative layout of negative-sampling datasets. ``random``: negatives take random context
+    # rows (usually another user). ``paired``: each positive is followed by
+    # ``negatives_per_positive`` negatives built on its own row, batches hold whole groups and the
+    # pairwise losses (bpr / ranknet / lambdarank) compare each positive with its own negatives.
+    negative_pairing: str = luigi.ChoiceParameter(choices=["random", "paired"], default="random")
+    negatives_per_positive: int = luigi.IntParameter(default=1)
 
     # Ranking validation (``monitor_metric="val_ndcg@10"`` etc.): queries ranked per epoch.
     val_ranking_sample_size: int = luigi.IntParameter(default=2000)
@@ -1177,7 +1188,8 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
             monitors["lr_scheduler_params.monitor"] = dict(self.lr_scheduler_params or {}).get("monitor", "val_loss")
         check_validation_loss(module, self.loss_function, monitors)
         with preserved_random_state():
-            n = max(1, min(n_rows, len(self.train_dataset)))
+            group = int(getattr(self.train_dataset, "group_size", 1))  # paired negatives: whole groups
+            n = max(group, min(n_rows, len(self.train_dataset)) // group * group)
             batch = default_convert(self.train_dataset[list(range(n))])
         input_names = [c.name for c in self.project_config.input_columns]
         item_name = self.project_config.item_column.name
@@ -1477,6 +1489,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         every other loss uses :class:`mars_rec.torch.lightning_module.RecommenderLightningModule`.
         """
         loss_fn = self._get_loss_function()
+        self._configure_pairing(loss_fn)
         optimizer = self._get_optimizer(module)
         lr_scheduler_config = self._get_lr_scheduler_config(optimizer)
         cls = (
@@ -1526,6 +1539,39 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         if self.precision:
             return self.precision
         return "16-mixed" if self.device == "cuda" else "32-true"
+
+    def _pairing_kwargs(self) -> Dict[str, Any]:
+        """Dataset kwargs for ``negative_pairing="paired"`` (empty for the default layout)."""
+        if getattr(self, "negative_pairing", "random") == "random":
+            return {}
+        from mars_rec.data.dataset import InteractionsWithNegativeSamplingDataset
+
+        if not (
+            isinstance(self.project_config.dataset_class, type)
+            and issubclass(self.project_config.dataset_class, InteractionsWithNegativeSamplingDataset)
+        ):
+            raise ValueError(
+                f"negative_pairing='paired' needs a negative-sampling dataset "
+                f"(InteractionsWithNegativeSamplingDataset or a shortcut), got {self.project_config.dataset_class}"
+            )
+        if self.negatives_per_positive < 1:
+            raise ValueError(f"negatives_per_positive must be >= 1, got {self.negatives_per_positive}")
+        return {"negative_pairing": "paired", "negatives_per_positive": int(self.negatives_per_positive)}
+
+    def _configure_pairing(self, loss_fn: nn.Module) -> None:
+        """Tell a pairwise loss the paired group size, or warn once that its pairs cross users."""
+        if not hasattr(loss_fn, "group_size"):
+            return
+        group_size = 1 + int(self.negatives_per_positive) if self._pairing_kwargs() else 1
+        if group_size > 1:
+            loss_fn.group_size = group_size
+            logger.info("%s pairs each positive with its own %d negatives", self.loss_function, group_size - 1)
+        elif self.negative_proportion > 0:
+            logger.warning(
+                "loss_function=%r pairs positives with random in-batch negatives, which usually belong to other "
+                "users: it does not optimise each user's ranking. Set negative_pairing='paired' for per-user pairs.",
+                self.loss_function,
+            )
 
     def _get_loss_function(self):
         params = dict(self.loss_function_params) if self.loss_function_params else {}
@@ -1954,6 +2000,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
             self.batch_size,
             shuffle=True if sample_weights is None else False,
             sample_weights=sample_weights,
+            group_size=getattr(self.train_dataset, "group_size", 1),
         )
         return NoAutoCollationDataLoader(
             self.train_dataset,
@@ -1966,7 +2013,9 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         """DataLoader over the validation dataset, or ``None`` when the split is empty."""
         if len(self.val_data_frame) == 0:
             return None
-        batch_sampler = FasterBatchSampler(self.val_dataset, self.batch_size, shuffle=False)
+        batch_sampler = FasterBatchSampler(
+            self.val_dataset, self.batch_size, shuffle=False, group_size=getattr(self.val_dataset, "group_size", 1)
+        )
         return NoAutoCollationDataLoader(
             self.val_dataset,
             batch_sampler=batch_sampler,
