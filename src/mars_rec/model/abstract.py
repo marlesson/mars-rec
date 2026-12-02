@@ -33,6 +33,15 @@ class RecommenderModule(nn.Module, metaclass=abc.ABCMeta):
     positional argument per entry in
     :attr:`ProjectConfig.input_columns`, in declaration order.
 
+    Optional hook: ``compute_loss(self, inputs, targets) -> torch.Tensor``.
+    A model that computes its own training objective (sampled negatives,
+    pairwise or adversarial terms) defines it and trains with
+    ``loss_function="dummy"``. ``inputs`` is the tuple of input tensors in
+    ``forward()`` order and ``targets`` the label tensor; the result is a
+    scalar or one value per row (averaged). It is used for training *and*
+    validation, so ``val_loss`` is meaningful; ``forward()`` keeps returning
+    scores. See :class:`~mars_rec.torch.lightning_module.RecommenderLightningModule`.
+
     :param project_config: The :class:`ProjectConfig` of the project
         being trained. Stored on ``self._project_config`` for
         downstream introspection (e.g. ``forward`` can branch on

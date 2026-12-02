@@ -72,6 +72,69 @@ personalisation. The training log prints the model and baseline side by side:
   coverage@10              0.4539     0.4478
 ```
 
+## Item-group exposure
+
+With `ranking_item_group_column` set, the test evaluation also measures how the recommendations'
+exposure is shared among **item groups**: genres, providers, upload types, popularity tiers, or any
+other column of the splits. The metrics are computed from the same top-k lists, for the model and
+for the popularity baseline, by
+[`compute_group_exposure_metrics`][mars_rec.evaluation.compute_group_exposure_metrics]:
+
+```bash
+mars-rec run supervised ... --ranking-metrics --ranking-item-group-column genre --ranking-group-target catalog
+mars-rec results --metric exposure_tv@10 --metric reo@10
+```
+
+**Groups and target.** Each item's group is its value in the column. A list value (or a string
+holding a Python list, as a CSV stores it) puts the item in several groups, and it then counts for
+each of them. Items without a value belong to no group and are left out of the shares. The target
+`w` is set by `ranking_group_target`:
+
+- `uniform`: equal shares.
+- `catalog`: each group's share of the catalogue.
+- explicit JSON weights, normalised to sum to 1.
+
+**Exposure shares** are pooled over every list. With `x_g` the share of group `g`, which counts each
+rank once, or `1/log2(rank+1)` with `ranking_group_position_weight=dcg`:
+
+| Metric | Definition |
+|---|---|
+| `group_share_<g>@k` | `x_g` |
+| `exposure_tv@k` | total variation `½ Σ_g ∣x_g − w_g∣` (0 = on target) |
+| `exposure_kl@k` | `KL(w ‖ x)` in nats |
+| `exposure_js@k` | Jensen–Shannon divergence of `x` and `w`, base 2 (0 to 1) |
+| `min_share_ratio@k` | `min_g x_g / w_g` over groups with a positive target (1 = every group reaches its target) |
+
+**Per list** (Geyik et al., KDD 2019). These are averaged per user and then over users, like the
+accuracy metrics:
+
+| Metric | Definition |
+|---|---|
+| `ndkl@k` | `Σ_{i≤k} KL(p_i ‖ w) / log2(i+1)` divided by `Σ_{i≤k} 1/log2(i+1)`, with `p_i` the group shares of the list's top-i |
+| `min_skew@k`, `max_skew@k` | `min_g` / `max_g` of `log(p_g / w_g)` over the top-k, for groups with a positive target |
+
+**Recommendation rates** (Zhu et al., SIGIR 2020). These count every (list, item, group)
+membership:
+
+| Metric | Definition |
+|---|---|
+| `rsp@k` | ranking statistical parity: std / mean over groups of `P(rec@k ∣ g)`, the group's recommended items over its candidate items (seen items excluded) |
+| `reo@k` | ranking equal opportunity: std / mean over groups of `P(rec@k ∣ g, relevant)` |
+| `recall_g<g>@k`, `recall_min@k` | that per-group recall and its minimum |
+
+Lower is fairer for TV, KL, JS, NDKL, RSP and REO. Some edge cases:
+
+- An empty share inside a logarithm (KL, NDKL, skew) is smoothed to `1e-6`. As a result, `min_skew` is
+  very negative whenever a list misses a group with a positive target.
+- Groups without candidates are left out of RSP. Groups without relevant items are left out of REO,
+  and their `recall_g` is `nan`.
+- A metric with nothing to average is `nan`.
+
+The pooled, rank-uniform shares are the same exposure counts as FairDiverse's `Exposure` mode. TV,
+KL, JS, RSP, REO, NDKL and skew follow the papers above. `group_exposure.png` plots the shares against
+the target. These metrics describe the item side (providers); user-side fairness and re-ranking for
+exposure are out of scope here.
+
 ## Confidence intervals
 
 A difference of a few percent between the model and the baseline can be noise. The test evaluation

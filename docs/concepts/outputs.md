@@ -32,6 +32,7 @@ Every training run writes to `$OUTPUT_PATH/models/SupervisedModelTraining/result
     │   └── plots/
     │       ├── scores.png           # Score distribution of the ranked candidates (ranking_metrics=True)
     │       ├── ranking_metrics.png  # Model vs popularity for every <metric>@k (ranking_metrics=True)
+    │       ├── group_exposure.png   # Item-group shares vs target + recall per group (ranking_item_group_column)
     │       ├── confusion_matrix.png # Binary targets only
     │       ├── roc_curve.png        # Binary targets only
     │       └── precision_recall_curve.png
@@ -56,7 +57,12 @@ main parameters; blue for train and for the model, red for validation, gray for 
   relevant item per query, `map` and `mrr`) is drawn once. Error bars are the 95% bootstrap
   intervals over users (`ranking_confidence_intervals` in `metrics.json`, see
   [Confidence intervals](evaluation.md#confidence-intervals)); each relative difference has its own
-  interval below it, in bold when that interval excludes 0.
+  interval below it, in bold when that interval excludes 0. The item-group metrics are not drawn
+  here; they have their own figure.
+- **`group_exposure.png`** (with `ranking_item_group_column`): each item group's share of the
+  exposure at k = 10 for the model and the popularity baseline, with the target share as a tick,
+  and the recall per group. The header holds TV, min share/target, RSP and REO. See
+  [Item-group exposure](evaluation.md#item-group-exposure).
 - **`scores.png`**: the raw `recommendation_score` of the ranked candidates, as two densities: the
   relevant items (blue) and a sample of up to 200,000 other candidates (gray), with their medians and
   `P(rel > other)`, the share of (relevant, other) pairs, pooled over all queries, that the model

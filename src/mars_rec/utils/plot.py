@@ -580,6 +580,84 @@ def plot_ranking_metrics(
 
 
 @_styled
+def plot_group_exposure(
+    metrics: Mapping[str, float],
+    target: Mapping[str, float],
+    baseline: Optional[Mapping[str, float]] = None,
+    k: int = 10,
+    model_name: Optional[str] = None,
+    task_id: Optional[str] = None,
+    extra_info: Optional[dict] = None,
+    baseline_label: str = "Popularity",
+) -> Optional[Figure]:
+    """Item-group exposure at ``k``: each group's share vs its target, and its recall.
+
+    Left: ``group_share_<g>@k`` of the model (and the baseline) as horizontal
+    bars, the target share as a tick. Right: ``recall_g<g>@k``, when any group
+    has relevant items. The header lists ``exposure_tv``, ``min_share_ratio``,
+    ``rsp`` and ``reo`` at ``k``. Returns ``None`` without group shares at ``k``.
+
+    Args:
+        metrics: Model metrics (:func:`mars_rec.evaluation.compute_group_exposure_metrics`).
+        target: ``{label: target share}``.
+        baseline: Baseline metrics with the same keys (optional).
+        k: Cut-off to draw.
+        model_name: Model class name for the title.
+        task_id: Task ID hash for identification.
+        extra_info: Dict of extra metadata to show.
+        baseline_label: Legend name of the baseline.
+    """
+    baseline = baseline or {}
+    labels = list(target)
+    if not labels or not all(f"group_share_{g}@{k}" in metrics for g in labels):
+        return None
+    recall = [metrics.get(f"recall_g{g}@{k}", float("nan")) for g in labels]
+    has_recall = any(np.isfinite(recall))
+    summary = [
+        f"{name} {metrics[f'{key}@{k}']:.3f}"
+        for key, name in (
+            ("exposure_tv", "TV"),
+            ("min_share_ratio", "min share/target"),
+            ("rsp", "RSP"),
+            ("reo", "REO"),
+        )
+        if f"{key}@{k}" in metrics and np.isfinite(metrics[f"{key}@{k}"])
+    ]
+    lines = [_subtitle(task_id, extra_info), f"@{k}: " + "  ·  ".join(summary) if summary else ""]
+    height = max(2.6, 0.32 * len(labels) + 1.2)
+    fig, header, axes = _figure(2 if has_recall else 1, ncols=2, panel_size=(5.0, height), header_lines=len(lines))
+    _draw_header(header, f"Item-group exposure @{k}", model_name, lines)
+
+    y = np.arange(len(labels))[::-1]
+    with_base = all(f"group_share_{g}@{k}" in baseline for g in labels)
+    height_bar = 0.38 if with_base else 0.6
+    offset = height_bar / 2 if with_base else 0
+
+    def bars(ax, key: str, title: str, with_target: bool) -> None:
+        model_vals = [metrics.get(key.format(g=g), np.nan) for g in labels]
+        ax.barh(y + offset, np.nan_to_num(model_vals), height_bar, color=MODEL_COLOR, label="Model")
+        if with_base:
+            base_vals = [baseline.get(key.format(g=g), np.nan) for g in labels]
+            ax.barh(y - offset, np.nan_to_num(base_vals), height_bar, color=REFERENCE_COLOR, label=baseline_label)
+        if with_target:
+            ax.scatter(
+                [target[g] for g in labels], y, marker="|", s=260, linewidths=2.2, color=INK, zorder=5, label="Target"
+            )
+        ax.set_yticks(y, labels)
+        ax.tick_params(axis="y", labelcolor=INK)
+        ax.set_title(title)
+        ax.grid(axis="y", visible=False)
+        _despine(ax)
+
+    bars(axes[0], "group_share_{g}@" + str(k), "Exposure share", with_target=True)
+    axes[0].legend(loc="lower right")
+    if has_recall:
+        bars(axes[1], "recall_g{g}@" + str(k), "Recall per group", with_target=False)
+        axes[1].set_xlim(0, 1)
+    return fig
+
+
+@_styled
 def plot_confusion_matrix(
     y_true: np.ndarray,
     y_scores: np.ndarray,

@@ -8,6 +8,8 @@ commands installed by ``pip install -e .``:
   ``--task-class``) through Luigi.
 - ``mars-rec run data <module> <TaskClass>`` — run an arbitrary
   data-preparation Luigi task.
+- ``mars-rec task-id`` — print the task id a ``run supervised`` would get,
+  without running it.
 - ``mars-rec list`` — list previously executed runs.
 - ``mars-rec compare`` — paired significance tests between runs (:mod:`mars_rec.stats`).
 - ``mars-rec results`` — compare per-run metrics / hyperparameters.
@@ -67,7 +69,7 @@ def _import_task_class(module_path: str, class_name: str):
     return getattr(importlib.import_module(module_path), class_name)
 
 
-def _write_run_config(config_path: str, task_cls) -> str:
+def _write_run_config(config_path: str, task_cls, quiet: bool = False) -> str:
     """Validate a run file and write it as a temporary Luigi config; return its path.
 
     The caller deletes the file. It is also registered with the in-process
@@ -88,7 +90,8 @@ def _write_run_config(config_path: str, task_cls) -> str:
     with os.fdopen(fd, "w") as f:
         f.write(text)
     luigi.configuration.add_config_path(path)
-    click.echo(f"Run config: {config_path} ({len(config)} parameter(s); command-line flags override it)")
+    if not quiet:
+        click.echo(f"Run config: {config_path} ({len(config)} parameter(s); command-line flags override it)")
     return path
 
 
@@ -107,32 +110,71 @@ def _parse_seeds(seeds: str, args: Tuple[str]) -> list:
     return values
 
 
+def _build_task(args: Tuple[str], module_path: str, class_name: str):
+    """Build the task ``luigi --module <module_path> <class_name> <args>`` would run, in-process.
+
+    Uses Luigi's own command-line parser, so flags, boolean switches and the
+    task's section of the Luigi configuration (``--config`` registers it with
+    :func:`_write_run_config`) resolve exactly as in the dispatched subprocess.
+    Nothing is created on disk.
+    """
+    import contextlib
+    import io
+
+    from luigi.cmdline_parser import CmdlineParser
+
+    task_cls = _import_task_class(module_path, class_name)
+    stderr = io.StringIO()
+    try:
+        with (
+            contextlib.redirect_stderr(stderr),
+            CmdlineParser.global_instance([task_cls.get_task_family(), *args]) as cp,
+        ):
+            return cp.get_task_obj()
+    except SystemExit as e:  # argparse rejected the flags; keep its one-line error, not the full usage
+        lines = [line for line in stderr.getvalue().splitlines() if line.strip()]
+        raise click.UsageError(lines[-1] if lines else f"invalid task arguments: {' '.join(args)}") from e
+
+
 def _invalidate_supervised_cache(
     args: Tuple[str],
     module_path: str = "mars_rec.simulation.training",
     class_name: str = "SupervisedModelTraining",
 ):
     """Build the dispatched training task from CLI args and delete its cached outputs."""
-    task_cls = _import_task_class(module_path, class_name)
-
-    params = {}
-    it = iter(args)
-    for arg in it:
-        if arg.startswith("--"):
-            key = arg.lstrip("-").replace("-", "_")
-            try:
-                value = next(it)
-                if value.startswith("--"):
-                    params[key] = "True"
-                    key = value.lstrip("-").replace("-", "_")
-                    continue
-                params[key] = value
-            except StopIteration:
-                params[key] = "True"
-
-    task = task_cls.from_str_params(params)
-    task.invalidate_cache()
+    _build_task(args, module_path, class_name).invalidate_cache()
     click.echo("Cache invalidated. Re-running entire pipeline...")
+
+
+def _split_task_class(task_class: str) -> Tuple[str, str]:
+    if "." not in task_class:
+        raise click.BadParameter(
+            f"--task-class must be a fully-qualified Python path (`module.submodule.ClassName`), got {task_class!r}"
+        )
+    module_path, class_name = task_class.rsplit(".", 1)
+    return module_path, class_name
+
+
+_TASK_CLASS_OPTION = click.option(
+    "--task-class",
+    default="mars_rec.simulation.training.SupervisedModelTraining",
+    help=(
+        "Fully-qualified path of the Luigi training task to dispatch "
+        "(e.g. a `SupervisedModelTraining` subclass in your project). "
+        "Default is `mars_rec.simulation.training.SupervisedModelTraining`."
+    ),
+)
+
+_CONFIG_OPTION = click.option(
+    "--config",
+    "config_path",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False),
+    help=(
+        "Run file (.toml, .yaml/.yml or .json) holding the task parameters. Flags given on the "
+        "command line override it. See mars_rec.run_config."
+    ),
+)
 
 
 def _get_results_dir():
@@ -257,25 +299,8 @@ def run():
     default=False,
     help="Force re-execution of the entire pipeline, ignoring cached results.",
 )
-@click.option(
-    "--task-class",
-    default="mars_rec.simulation.training.SupervisedModelTraining",
-    help=(
-        "Fully-qualified path of the Luigi training task to dispatch "
-        "(e.g. a `SupervisedModelTraining` subclass in your project). "
-        "Default is `mars_rec.simulation.training.SupervisedModelTraining`."
-    ),
-)
-@click.option(
-    "--config",
-    "config_path",
-    default=None,
-    type=click.Path(exists=True, dir_okay=False),
-    help=(
-        "Run file (.toml, .yaml/.yml or .json) holding the task parameters. Flags given on the "
-        "command line override it. See mars_rec.run_config."
-    ),
-)
+@_TASK_CLASS_OPTION
+@_CONFIG_OPTION
 @click.option(
     "--seeds",
     default=None,
@@ -296,11 +321,7 @@ def supervised(no_cache: bool, task_class: str, config_path: str, seeds: str, ar
     ``--seeds 1,2,3`` runs the configuration once per seed (each seed is a
     separate run with its own task id) and stops at the first failure.
     """
-    if "." not in task_class:
-        raise click.BadParameter(
-            f"--task-class must be a fully-qualified Python path (`module.submodule.ClassName`), got {task_class!r}"
-        )
-    module_path, class_name = task_class.rsplit(".", 1)
+    module_path, class_name = _split_task_class(task_class)
     seed_list = _parse_seeds(seeds, args) if seeds else [None]
     luigi_config_path = None
     if config_path:
@@ -318,6 +339,69 @@ def supervised(no_cache: bool, task_class: str, config_path: str, seeds: str, ar
     finally:
         if luigi_config_path:
             os.remove(luigi_config_path)
+
+
+@cli.command(
+    "task-id",
+    context_settings=dict(ignore_unknown_options=True),
+)
+@_TASK_CLASS_OPTION
+@_CONFIG_OPTION
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Print a JSON object with the task id, the task directory and whether the run is complete.",
+)
+@click.argument("args", nargs=-1, type=click.UNPROCESSED)
+def task_id_cmd(task_class: str, config_path: str, as_json: bool, args: Tuple[str]):
+    """Print the task id ``run supervised`` would use for the same options, without running it.
+
+    Takes the same ``--task-class``, ``--config`` and task flags as ``run
+    supervised`` (e.g. ``mars-rec task-id --config run.toml --seed 7``) and
+    resolves them the same way, so the id is the one the run gets. Nothing
+    is created and Luigi does not run. With ``--json`` it also prints the
+    task directory and whether that run has finished (its ``_SUCCESS``
+    marker, see :func:`mars_rec.utils.files.is_complete_run`).
+    """
+    from mars_rec.utils.files import is_complete_run
+
+    import luigi.configuration
+
+    module_path, class_name = _split_task_class(task_class)
+    config_paths = list(type(luigi.configuration.get_config())._config_paths)
+    luigi_config_path = None
+    if config_path:
+        luigi_config_path = _write_run_config(config_path, _import_task_class(module_path, class_name), quiet=True)
+    try:
+        task = _build_task(args, module_path, class_name)
+    except click.UsageError:
+        raise
+    except Exception as e:  # noqa: BLE001 — Luigi raises its own errors for missing / bad parameters
+        raise click.UsageError(str(e)) from e
+    finally:
+        if luigi_config_path:
+            os.remove(luigi_config_path)
+            # Drop the run file's values: ``reload()`` only adds to the parser, so rebuild it.
+            parser_cls = type(luigi.configuration.get_config())
+            parser_cls._config_paths[:] = config_paths
+            parser_cls._instance = None
+    if not as_json:
+        click.echo(task.task_id)
+        return
+    task_dir = getattr(task, "task_dir", None)
+    click.echo(
+        json.dumps(
+            {
+                "task_id": task.task_id,
+                "task_family": task.get_task_family(),
+                "task_dir": task_dir,
+                "complete": bool(task_dir and os.path.isdir(task_dir) and is_complete_run(task_dir)),
+            },
+            indent=2,
+        )
+    )
 
 
 @run.command(
