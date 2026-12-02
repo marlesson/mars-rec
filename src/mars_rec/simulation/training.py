@@ -2665,6 +2665,8 @@ class SupervisedModelTraining(TorchModelTraining):
             item_attributes=attributes,
             rng=np.random.default_rng(self.seed),
             catalog=self._full_catalog_idx(),
+            exposure_k=min((k for k in DEFAULT_KS if k >= 10), default=max(DEFAULT_KS)),
+            position_weight=self.ranking_group_position_weight,
         )
 
     def _validation_ranking_metrics(self, model: nn.Module) -> Dict[str, float]:

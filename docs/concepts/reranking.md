@@ -127,9 +127,38 @@ next. The [`RerankContext`][mars_rec.reranking.RerankContext] holds:
 |---|---|---|
 | [`IdentityReranker`][mars_rec.reranking.IdentityReranker] | — | Keeps the model's order (a sanity check). |
 | [`MMRReranker`][mars_rec.reranking.MMRReranker] | `similarity_column`, `lambda_=0.7` | Maximal marginal relevance: greedily picks `λ·rel − (1−λ)·max sim` to the items already picked. Cosine similarity for vector columns, equality for categorical ones. |
-| [`ExposureControllerReranker`][mars_rec.reranking.ExposureControllerReranker] | `group_column`, `target="uniform"`, `strength=1.0`, `group_aggregate="mean"` | Stateful, FairCo-style proportional controller: boosts groups whose share of the served exposure (DCG weights) is below `target` (`uniform`, `catalog` or `{group: weight}`). Groups are parsed like the evaluation's ([`ItemGroups.from_values`][mars_rec.evaluation.ItemGroups.from_values]), so labels, multi-label membership and the `catalog` target match `ranking_item_group_column`. A multi-label item counts for each of its groups. Its boost is the mean (or `max`) of its groups' errors. |
+| [`ExposureControllerReranker`][mars_rec.reranking.ExposureControllerReranker] | `group_column`, `target="uniform"`, `strength=1.0`, `group_aggregate="mean"`, `exposure_k=None`, `position_weight=None`, `mode="absolute"` | Stateful, FairCo-style proportional controller: boosts groups whose share of the served exposure (DCG weights) is below `target` (`uniform`, `catalog` or `{group: weight}`). Groups are parsed like the evaluation's ([`ItemGroups.from_values`][mars_rec.evaluation.ItemGroups.from_values]), so labels, multi-label membership and the `catalog` target match `ranking_item_group_column`. A multi-label item counts for each of its groups. Its boost is the mean (or `max`) of its groups' errors. |
 
 `rel` is the model score min-max normalised within the query.
+
+### What the exposure controller tracks
+
+The controller compares the exposure each group has received so far with the target, and boosts the
+groups that are behind. By default, it counts **every served item** (`max(ks)` = 20 per list in the
+evaluation) with **DCG weights**. The metric it is usually meant to drive, `exposure_tv@k`, counts
+the **top `k`** items with **uniform** weights (unless `ranking_item_group_column` is used with
+`ranking_group_position_weight=dcg`). The two quantities differ. For example, a list whose top 10 is
+all group `a` and whose ranks 11–20 are all group `b` looks partly balanced to the default state,
+while `exposure_tv@10` sees only group `a`.
+
+To make the controller track the reported metric, give it the evaluation's settings:
+
+```toml
+[[rerankers]]
+name = "fair"
+reranker = "mars_rec.reranking.ExposureControllerReranker"
+params = { group_column = "genre", target = "catalog", exposure_k = "eval", position_weight = "eval", strength = [1.0, 3.0, 10.0] }
+```
+
+- `exposure_k = "eval"` counts the first `k` served items, with `k` the smallest evaluated cut-off
+  ≥ 10 (`RerankContext.exposure_k`). An integer sets it directly.
+- `position_weight = "eval"` uses the run's `ranking_group_position_weight`. `"uniform"` and `"dcg"`
+  set it directly.
+- `mode = "relative"` uses the relative error `(w_g − x_g) / max(w_g, relative_eps)`. Groups with a
+  small target then get a boost comparable to large groups, without a huge `strength`.
+
+The defaults (`None`, `None`, `"absolute"`) keep the original behaviour, so existing grids give the
+same numbers.
 
 ## Writing your own
 

@@ -54,12 +54,18 @@ class RerankContext:
         that column (``None`` when unknown), for the columns of :meth:`Reranker.required_item_columns`.
     :ivar rng: Generator seeded from the run seed.
     :ivar catalog: Item indices of the catalogue.
+    :ivar exposure_k: Cut-off of the exposure metric the evaluation reports and an exposure
+        controller should drive (``exposure_tv@k``): the smallest evaluated ``k`` >= 10.
+    :ivar position_weight: The evaluation's exposure position weight (``ranking_group_position_weight``):
+        ``"uniform"`` or ``"dcg"``.
     """
 
     n_items: int
     item_attributes: Dict[str, np.ndarray] = field(default_factory=dict)
     rng: np.random.Generator = field(default_factory=lambda: np.random.default_rng(0))
     catalog: Optional[np.ndarray] = None
+    exposure_k: int = 10
+    position_weight: str = "uniform"
 
     def attribute(self, column: str) -> np.ndarray:
         if column not in self.item_attributes:
@@ -216,27 +222,63 @@ class ExposureControllerReranker(Reranker):
     served exposure follows ``w``. Stateful: the evaluation replays queries in stream
     order and calls :meth:`observe`.
 
+    **What the state measures.** By default the served exposure counts every served
+    item (``max(ks)`` per list in the evaluation) with DCG weights, which is not the
+    quantity ``exposure_tv@k`` reports (the top-``k`` items, uniform weights unless
+    ``ranking_group_position_weight=dcg``). Set ``exposure_k="eval"`` and
+    ``position_weight="eval"`` to count exactly what the evaluation measures (from the
+    :class:`RerankContext`), or give them explicitly. With ``mode="relative"`` the boost
+    is the relative error ``(w_g − x_g) / max(w_g, relative_eps)``, which pushes groups
+    with small targets without a huge ``strength``.
+
     :param group_column: Item column holding each item's group (or list of groups).
     :param target: ``"uniform"``, ``"catalog"`` (each group's share of the catalogue
         memberships) or weights ``{group: weight}``.
     :param strength: Gain of the controller (0 = the model's order).
     :param group_aggregate: How a multi-label item's boost combines its groups' errors:
         ``"mean"`` (default) or ``"max"``. Single-label items are unaffected.
+    :param exposure_k: Served items counted per list: ``None`` (default, every served
+        item), an integer, or ``"eval"`` (the evaluation's ``exposure_k``).
+    :param position_weight: Weight of a served rank: ``None`` (default, ``"dcg"``),
+        ``"uniform"``, ``"dcg"`` or ``"eval"`` (the evaluation's position weight).
+    :param mode: ``"absolute"`` (default, ``w_g − x_g``) or ``"relative"``
+        (``(w_g − x_g) / max(w_g, relative_eps)``).
+    :param relative_eps: Floor of ``w_g`` in the relative error.
     """
 
     stateful = True
 
     def __init__(
-        self, group_column: str, target: Any = "uniform", strength: float = 1.0, group_aggregate: str = "mean"
+        self,
+        group_column: str,
+        target: Any = "uniform",
+        strength: float = 1.0,
+        group_aggregate: str = "mean",
+        exposure_k: Any = None,
+        position_weight: Optional[str] = None,
+        mode: str = "absolute",
+        relative_eps: float = 1e-3,
     ) -> None:
         if strength < 0:
             raise ValueError(f"strength must be >= 0, got {strength}")
         if group_aggregate not in ("mean", "max"):
             raise ValueError(f"group_aggregate must be 'mean' or 'max', got {group_aggregate!r}")
+        if not (exposure_k is None or exposure_k == "eval" or (isinstance(exposure_k, int) and exposure_k > 0)):
+            raise ValueError(f"exposure_k must be None, a positive integer or 'eval', got {exposure_k!r}")
+        if position_weight not in (None, "uniform", "dcg", "eval"):
+            raise ValueError(f"position_weight must be None, 'uniform', 'dcg' or 'eval', got {position_weight!r}")
+        if mode not in ("absolute", "relative"):
+            raise ValueError(f"mode must be 'absolute' or 'relative', got {mode!r}")
+        if relative_eps <= 0:
+            raise ValueError(f"relative_eps must be > 0, got {relative_eps}")
         self.group_column = group_column
         self.target = target
         self.strength = float(strength)
         self.group_aggregate = group_aggregate
+        self.exposure_k = exposure_k
+        self.position_weight = position_weight
+        self.mode = mode
+        self.relative_eps = float(relative_eps)
 
     def required_item_columns(self) -> List[str]:
         return [self.group_column]
@@ -257,6 +299,9 @@ class ExposureControllerReranker(Reranker):
         self._n_groups = self._membership.sum(axis=1)
         self._target = groups.target
         self._exposure = np.zeros(len(self._labels))
+        self._k = context.exposure_k if self.exposure_k == "eval" else self.exposure_k
+        weight = context.position_weight if self.position_weight == "eval" else self.position_weight
+        self._weight = weight or "dcg"
 
     @property
     def exposure_share(self) -> np.ndarray:
@@ -267,6 +312,8 @@ class ExposureControllerReranker(Reranker):
     def _boost(self, items: np.ndarray) -> np.ndarray:
         member = self._membership[items]
         error = self._target - self.exposure_share
+        if self.mode == "relative":
+            error = error / np.maximum(self._target, self.relative_eps)
         if self.group_aggregate == "max":
             boost = np.where(member > 0, error[None, :], -np.inf).max(axis=1)
             return np.where(np.isfinite(boost), boost, 0.0)
@@ -278,8 +325,14 @@ class ExposureControllerReranker(Reranker):
         return np.argsort(-adjusted, kind="stable")[:n]
 
     def observe(self, served_items: np.ndarray) -> None:
-        member = self._membership[np.asarray(served_items, dtype=np.int64)]
-        weights = 1.0 / np.log2(np.arange(len(member)) + 2.0)
+        served = np.asarray(served_items, dtype=np.int64)
+        if self._k is not None:
+            served = served[: self._k]
+        member = self._membership[served]
+        if self._weight == "uniform":
+            weights = np.ones(len(member))
+        else:
+            weights = 1.0 / np.log2(np.arange(len(member)) + 2.0)
         self._exposure += weights @ member
 
 
