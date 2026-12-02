@@ -168,6 +168,11 @@ directory. The run is mirrored to `<uri>/<task_id>/` after every epoch, restored
 | `val_size` | `0.2` | Fraction of the remaining rows used for validation |
 | `dataset_split_method` | `time` | `time`, `holdout`, `column`, `k_fold` (see [Pipeline](../concepts/pipeline.md#2-data-preparation)) |
 | `n_splits` / `split_index` | `5` / `0` | K-fold configuration |
+| `split_strategy` | `global` | `global`, `column`, `per_user_ratio`, `per_user_time` or `date` (see [Split strategies](../concepts/pipeline.md#split-strategies)). The parameters below only apply to their strategy and are not part of the `task_id` at their defaults |
+| `split_column` / `split_values` | `split` / `{"train": "train", "val": "val", "test": "test"}` | `column`: the column holding each row's split and the value(s) of each split |
+| `split_seed` / `min_user_interactions` | `-1` / `3` | `per_user_ratio`: shuffle seed (`-1` uses `seed`); users with fewer rows stay in train (also `per_user_time`) |
+| `n_test_per_user` / `n_val_per_user` | `1` / `1` | `per_user_time`: last rows of each user for test / validation |
+| `val_start` / `test_start` | `""` | `date`: boundaries (numbers or ISO dates) on `timestamp_property` |
 | `negative_proportion` | `0.0` | Share of sampled negatives in the epoch (negative-sampling dataset classes, `negative_pairing="random"`) |
 | `negative_pairing` | `random` | `random`: negatives built on random interaction rows (usually other users). `paired`: each positive is followed by `negatives_per_positive` negatives on its own row, in whole-group batches, so `bpr` / `ranknet` / `lambdarank` pair per user. See [Pairwise losses](../concepts/models.md#pairwise-losses-and-paired-negatives). Not part of the `task_id` while `random` |
 | `negatives_per_positive` | `1` | Negatives per positive with `negative_pairing="paired"`. Not part of the `task_id` while `1` |

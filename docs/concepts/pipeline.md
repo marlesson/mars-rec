@@ -28,7 +28,8 @@ Any Luigi task that produces a file works. The bundled examples download public 
 1. Applies `eq_filters`, `neq_filters` and `isin_filters`, in that order.
 2. Creates the `available_items` column when it is missing (seeded by `seed`, so slates are reproducible).
    The column is only read when the `ProjectConfig` sets `available_items_column_name`.
-3. Splits the data into **train / validation / test**:
+3. Splits the data into **train / validation / test** with `split_strategy` (see
+   [Split strategies](#split-strategies)). The default, `global`:
     - **Test** split (`test_size`, default `0.2`): `test_split_type=random` (default) or `time`.
     - **Validation** split (`val_size`, default `0.2`, carved from the remaining train rows), using
       the method set by `dataset_split_method`:
@@ -48,6 +49,48 @@ You can run this step on its own:
 ```bash
 mars-rec run data examples.movielens.data PrepareMovieLensDataFrame
 ```
+
+### Split strategies
+
+`split_strategy` picks the protocol. The rows and users of each split are logged, the splits are
+disjoint, balancing (step 4) still applies afterwards, and the strategy is recorded in `params.json`
+and under `ranking_protocol.split` in `metadata.json`. Every new parameter is left out of the task id at
+its default, so existing runs keep their ids.
+
+| `split_strategy` | Parameters | Behaviour |
+|---|---|---|
+| `global` (default) | `test_size`, `test_split_type`, `val_size`, `dataset_split_method` | The split above: test over all rows, then validation from the rest |
+| `column` | `split_column` (`split`), `split_values` | Rows routed by a column the data (or an upstream step) already has. `split_values` maps `train` / `val` / `test` to a value or a list of values (default: the role names). Any other value fails, listing the values found |
+| `per_user_ratio` | `test_size`, `val_size`, `split_seed`, `min_user_interactions` (`3`) | Each user's rows are shuffled with `split_seed` (`-1`: `seed`) and cut by ratio: `round(n·test_size)` test and `round(n·val_size)` validation rows, always keeping one training row. Users with fewer than `min_user_interactions` rows stay in train |
+| `per_user_time` | `n_test_per_user` (`1`), `n_val_per_user` (`1`), `min_user_interactions` | Leave-last-out: each user's last rows by `timestamp_property` go to test, the ones before to validation. Timestamp ties keep the data order. Users with too few rows stay in train |
+| `date` | `val_start`, `test_start` | `train < val_start <= val < test_start <= test` on `timestamp_property`. Boundaries are numbers or ISO dates (an ISO date against a numeric column is read as Unix seconds). Without `val_start` there is no validation split |
+
+=== "Predefined column"
+
+    ```bash
+    mars-rec run supervised ... --split-strategy column --split-values '{"val": ["val", "valid"]}'
+    ```
+
+=== "Per-user 60/20/20"
+
+    ```bash
+    mars-rec run supervised ... --split-strategy per_user_ratio --test-size 0.2 --val-size 0.2 --split-seed 2020
+    ```
+
+=== "Leave-last-out"
+
+    ```bash
+    mars-rec run supervised ... --split-strategy per_user_time --n-test-per-user 1 --n-val-per-user 1
+    ```
+
+=== "Date boundaries"
+
+    ```bash
+    mars-rec run supervised ... --split-strategy date --val-start 2022-04-22 --test-start 2022-05-01
+    ```
+
+The per-user strategies read the `ProjectConfig` user column, and `per_user_time` / `date` read the
+data task's `timestamp_property`. A missing column fails with the columns the data has.
 
 ## 3. Training and evaluation
 
