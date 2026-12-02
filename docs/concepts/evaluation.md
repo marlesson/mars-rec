@@ -35,6 +35,24 @@ a **top-k recommendation** task. Training, `mars-rec evaluate` and
 scoring costs `queries × catalog` forward passes for point-wise models, and the log warns when that
 exceeds 50M pairs. The example projects use `sample_size_eval=2000`.
 
+### How candidates are scored
+
+The scores, and so the metrics, are the same on every path. Only the cost differs:
+
+| Model | Path | Cost |
+|---|---|---|
+| Embedding loss (`infonce`, …) with `get_target_emb` | [`score_candidates_emb`][mars_rec.inference.score_candidates_emb] | One `forward()` per query, then dot products |
+| `item_is_input=False` (`ce` / `nll`) | [`score_candidates_ce`][mars_rec.inference.score_candidates_ce] | One `forward()` per query: `[B, n_items]` logits |
+| Point-wise with [`encode_query` / `score_matrix`](models.md#factorised-scoring) | [`score_candidates_factorized`][mars_rec.inference.score_candidates_factorized] | `encode_query` once per query, `score_matrix` over the catalogue in item chunks |
+| Other point-wise models | [`score_candidates_bce`][mars_rec.inference.score_candidates_bce] | `forward()` on one expanded row per (query, candidate) |
+
+The factorised path is skipped, and the reason logged, when the project rewrites item-dependent
+inputs per candidate (`candidate_feature_lookup` / `candidate_feature_fn`) or when
+`ranking_scoring="expand"` forces the expanded rows (for debugging). It also serves the per-epoch
+validation ranking (`monitor_metric="val_ndcg@10"`) and `mars-rec predict`, which then ranks the whole
+catalogue for each input row. On the synthetic matrix factorisation (32 factors, CPU), 2000 queries
+× 10,000 items take 2.8 s expanded and 0.05 s factorised.
+
 ## Metrics
 
 All metrics are reported at `k ∈ {5, 10, 20}`. For a query, `R` is its relevant set and `hits` are
@@ -159,6 +177,52 @@ The bootstrap draws from its own generator (seeded with the run's `seed`), so it
 ranking nor the metrics. The intervals reflect the users of this test split; differences between
 training seeds are a separate source of variance (see `mars-rec results --group-seeds`).
 
+## Comparing runs: paired significance tests
+
+The intervals above compare a run with the popularity baseline. To compare two **runs** (two
+models, two settings), use `mars-rec compare`. With `ranking_metrics=True` the test evaluation also
+writes `eval/test/per_query.parquet`: one row per ranked query, with the user, the query (its row in
+the test frame), its relevant items and `ndcg`, `hit_rate`, `recall`, `precision`, `mrr` and `map`
+at every k. Averaging a column per user, then over users, gives the reported metric.
+
+```bash
+mars-rec compare --task-ids <A>,<B> --metric ndcg@10 --metric recall@20
+mars-rec compare --task-ids <A>,<B>,<C> --test permutation --holm
+```
+
+Two runs of the synthetic example, `n_factors` 2 (A) vs 16 (B):
+
+```
+476 queries, 476 users; paired by user (bootstrap, 10000 resamples, seed 0); difference = B - A
+    metric           A           B mean A mean B   B - A    rel             95% CI         p p (Holm)
+   ndcg@10 …97b871b6ca …fece62a00f 0.1888 0.3053 +0.1165 +61.7% [+0.0906, +0.1429] 9.999e-05   0.0002
+ recall@20 …97b871b6ca …fece62a00f 0.4180 0.5627 +0.1447 +34.6% [+0.1109, +0.1774] 9.999e-05   0.0002
+```
+
+The smallest bootstrap p-value is `1 / (resamples + 1)`. Raise `--n-resamples` to resolve smaller
+ones.
+
+How it works ([`mars_rec.stats`][mars_rec.stats]):
+
+1. The runs' query sets must match: same users, query rows and relevant items. Runs evaluated on
+   different splits, or with a `sample_size_eval` that sampled different queries, are refused.
+   `--intersect` compares them on the queries they share.
+2. Each run is averaged per user (`--by user`, the default, the same aggregation as the reported
+   metrics). `--by query` pairs the raw queries instead.
+3. For every pair `(A, B)` in the order given, the per-user differences `B - A` are tested:
+   - `--test bootstrap` (default): users resampled with replacement. It gives the percentile interval
+     and the two-sided p-value of the distribution shifted to the null.
+   - `--test permutation`: a sign-flip randomisation test. It is exact over all `2^n` sign assignments
+     for up to 16 users, and Monte Carlo above that.
+
+   The interval is always the paired bootstrap one.
+4. `--holm` adds Holm-Bonferroni adjusted p-values over every pair and metric.
+
+Results depend only on `--seed` (default 0), and `--json` prints them for scripts. A paired test on
+the same queries is far more sensitive than comparing seed means (`results --group-seeds`). It tests
+these models on this test split; it does not cover the variance between training seeds. To cover
+that, compare several seeds of each configuration.
+
 ## ROC-AUC
 
 With `ranking_metrics=True` the test rows (positives and negatives) are also scored for ROC-AUC by
@@ -174,6 +238,7 @@ clipping is applied, either of which would turn distinct scores into ties.
 | `metadata.json`, `eval/<name>/metrics.json` | `ranking_metrics` (model), `ranking_baseline` (most popular), `ranking_protocol`, `roc_auc_metrics` |
 | `eval/<name>/metrics.json` | `ranking_confidence_intervals` (see above), `classification_threshold` |
 | `eval/<name>/predictions.csv` | One row per query: user, `relevant_items`, `sorted_actions` (top-20 items), `action_scores`, `n_candidates` |
+| `eval/<name>/per_query.parquet` | One row per query: `user`, `query`, `relevant` and the per-query accuracy metrics, for `mars-rec compare` |
 
 `ranking_protocol` records how the numbers were produced. It holds the candidate source
 (`full_catalog`, `available_items` or the provider name), whether seen items were excluded, the

@@ -777,6 +777,9 @@ class RankingResult:
     :ivar relevant_scores: Model score of every relevant candidate.
     :ivar other_scores: Model scores of the other candidates, a uniform sample (with
         replacement) of at most ``score_sample_size`` (seen items excluded, as in the ranking).
+    :ivar per_query: ``{"<metric>@<k>": values}``, one value per evaluated query (aligned with
+        :attr:`queries`), for the metrics in :data:`PER_QUERY_METRICS`. Averaging them per user
+        gives :attr:`metrics`; paired tests between runs use them (:mod:`mars_rec.stats`).
     """
 
     metrics: Dict[str, float]
@@ -789,6 +792,11 @@ class RankingResult:
     confidence_intervals: Dict[str, Dict[str, List[float]]] = field(default_factory=dict)
     relevant_scores: np.ndarray = field(default_factory=lambda: np.empty(0))
     other_scores: np.ndarray = field(default_factory=lambda: np.empty(0))
+    per_query: Dict[str, np.ndarray] = field(default_factory=dict)
+
+
+# Accuracy metrics defined per query (kept per query in RankingResult.per_query).
+PER_QUERY_METRICS = ("ndcg", "hit_rate", "recall", "precision", "mrr", "map")
 
 
 def evaluate_rankings(
@@ -912,6 +920,9 @@ def evaluate_rankings(
         metrics.update(compute_group_exposure_metrics(top_items, relevant, **group_kwargs))
         if baseline:
             baseline.update(compute_group_exposure_metrics(baseline_items, relevant, **group_kwargs))
+    per_query_all: Dict[str, np.ndarray] = {}
+    compute_ranking_metrics(top_items, relevant, ks=ks, per_user=per_query_all)  # users=None: one value per query
+    per_query = {k: v for k, v in per_query_all.items() if k.split("@")[0] in PER_QUERY_METRICS}
     intervals = (
         paired_bootstrap_ci(model_per_user, baseline_per_user or None, n_resamples=n_bootstrap, seed=seed)
         if n_bootstrap > 0
@@ -953,6 +964,7 @@ def evaluate_rankings(
         confidence_intervals=intervals,
         relevant_scores=np.concatenate(relevant_scores) if relevant_scores else np.empty(0),
         other_scores=other,
+        per_query=per_query,
     )
 
 
