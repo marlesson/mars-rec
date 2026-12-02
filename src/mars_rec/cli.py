@@ -39,7 +39,14 @@ os.environ["LUIGI_CONFIG_PATH"] = os.path.join(os.path.split(mars_rec.__file__)[
 
 
 def _run_luigi(luigi_args, luigi_config_path=None) -> None:
-    """Dispatch ``luigi`` in a subprocess and exit with its return code.
+    """Dispatch ``luigi`` in a subprocess and exit with its return code (see :func:`_luigi_returncode`)."""
+    returncode = _luigi_returncode(luigi_args, luigi_config_path)
+    if returncode != 0:
+        sys.exit(returncode)
+
+
+def _luigi_returncode(luigi_args, luigi_config_path=None) -> int:
+    """Dispatch ``luigi`` in a subprocess and return its return code.
 
     Uses ``sys.executable -m luigi`` (not whatever ``luigi`` is first on
     ``PATH``) so the task runs in the same interpreter/venv as this CLI,
@@ -54,9 +61,7 @@ def _run_luigi(luigi_args, luigi_config_path=None) -> None:
     existing = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = os.pathsep.join([os.getcwd()] + ([existing] if existing else []))
     cmd = [sys.executable, "-m", "luigi", "--module", *luigi_args, "--local-scheduler"]
-    result = subprocess.run(cmd, env=env)
-    if result.returncode != 0:
-        sys.exit(result.returncode)
+    return subprocess.run(cmd, env=env).returncode
 
 
 def _import_task_class(module_path: str, class_name: str):
@@ -425,6 +430,200 @@ def data(args: Tuple[str]):
     _run_luigi(list(args))
 
 
+def _task_defaults(task_cls) -> dict:
+    """``{name: default}`` of the task's parameters that have one."""
+    from luigi.parameter import MissingParameterException
+
+    defaults = {}
+    for name, param in task_cls.get_params():
+        try:
+            defaults[name] = param.task_value(task_cls.get_task_family(), name)  # luigi.cfg value, else default
+        except MissingParameterException:
+            continue
+    return defaults
+
+
+def _train_sweep_run(module_path: str, class_name: str, task_cls, config: dict) -> bool:
+    """Train one sweep run as ``run supervised --config`` does: the run file as the task's Luigi section."""
+    import tempfile
+
+    from mars_rec.run_config import to_luigi_config
+
+    text = to_luigi_config(config, task_cls, base_config_path=os.environ.get("LUIGI_CONFIG_PATH"))
+    fd, path = tempfile.mkstemp(prefix="mars_rec_sweep_", suffix=".cfg")
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    try:
+        return _luigi_returncode([module_path, class_name], luigi_config_path=path) == 0
+    finally:
+        os.remove(path)
+
+
+@cli.command("sweep")
+@_TASK_CLASS_OPTION
+@click.option(
+    "--config", "config_path", required=True, help="Base run file (.toml/.yaml/.json), as `run supervised --config`."
+)
+@click.option(
+    "--grid",
+    "grid_path",
+    required=True,
+    help="Run file mapping parameters to lists of values; `recommender_extra_params.<key>` (or a nested table) "
+    "for model parameters.",
+)
+@click.option(
+    "--mode",
+    type=click.Choice(["grid", "one-at-a-time"]),
+    default="grid",
+    show_default=True,
+    help="grid: Cartesian product. one-at-a-time: the base, then one parameter varied at a time.",
+)
+@click.option("--seeds", default=None, help="Comma-separated seeds: every configuration is trained once per seed.")
+@click.option(
+    "--select",
+    default=None,
+    help="Validation metric at the kept epoch ranking the configurations, '<metric>[:min|max]' "
+    "(default: the base's monitor_metric / monitor_mode, else val_loss:min).",
+)
+@click.option(
+    "--constraint",
+    default="",
+    help="Clauses the ranking enforces on the kept epoch's metrics, e.g. 'val_exposure_tv@10<=0.1'.",
+)
+@click.option("--keep-going", is_flag=True, default=False, help="Continue after a failed run instead of stopping.")
+@click.option("--dry-run", is_flag=True, default=False, help="Print the configurations and task ids; train nothing.")
+@click.option(
+    "--name", "sweep_name", default=None, help="Sweep id (default: a hash of the base, grid, mode and seeds)."
+)
+def sweep_cmd(task_class, config_path, grid_path, mode, seeds, select, constraint, keep_going, dry_run, sweep_name):
+    """Train a grid (or one-at-a-time variations) of a base run file and rank it on validation.
+
+    Runs go one after the other through the same code path as ``run supervised
+    --config``, so their task ids are the same and finished runs are reused.
+    Configurations are ranked by ``--select`` at the kept epoch (seeds averaged),
+    feasible ones under ``--constraint`` first. Writes
+    ``OUTPUT_PATH/sweeps/<sweep_id>/{sweep.json,sweep.csv}``; ``mars-rec results
+    --sweep <sweep_id>`` lists its runs. See docs/concepts/sweeps.md.
+
+    \b
+      mars-rec sweep --config base.toml --grid sweep.toml --seeds 1,2 \\
+        --select val_ndcg@10:max --constraint 'val_exposure_tv@10<=0.1'
+    """
+
+    import luigi
+
+    import pandas as pd
+
+    from mars_rec.run_config import (
+        RunConfigError,
+        load_run_config,
+        read_run_config,
+        validate_run_config,
+    )
+    from mars_rec.selection import parse_constraints
+    from mars_rec.sweep import (
+        SWEEP_CSV,
+        SWEEP_JSON,
+        SweepRun,
+        config_hash,
+        expand_sweep,
+        parse_objective,
+        rank_configurations,
+        run_sweep,
+        sweep_id,
+        sweeps_dir,
+    )
+    from mars_rec.utils.files import is_complete_run
+
+    module_path, class_name = _split_task_class(task_class)
+    task_cls = _import_task_class(module_path, class_name)
+    try:
+        base = load_run_config(config_path, task_cls)
+        grid = read_run_config(grid_path)
+        seed_list = _parse_seeds(seeds, ()) if seeds else []
+        if "seed" in grid:
+            raise ValueError("sweep the seed with --seeds, not in the grid")
+        configurations = expand_sweep(base, grid, mode, defaults=_task_defaults(task_cls))
+        select = select or f"{base.get('monitor_metric', 'val_loss')}:{base.get('monitor_mode', 'min')}"
+        parse_objective(select)
+        parse_constraints(constraint)
+        runs = []
+        for label, overrides, config in configurations:
+            config = validate_run_config(config, task_cls, source=f"{grid_path} ({label})")
+            for seed in seed_list or [None]:
+                run_config = {**config, "seed": seed} if seed is not None else dict(config)
+                runs.append(SweepRun(label, overrides, run_config, seed=seed))
+    except (RunConfigError, ValueError) as exc:
+        raise click.UsageError(str(exc)) from exc
+
+    for run in runs:  # same task id as `run supervised --config` (validated run file → task parameters)
+        task = task_cls(**run.config)
+        run.task_id, run.task_dir = task.task_id, getattr(task, "task_dir", None)
+    sid = sweep_name or sweep_id(task_cls.get_task_family(), base, grid, mode, seed_list)
+    done = lambda run: bool(run.task_dir and os.path.isdir(run.task_dir) and is_complete_run(run.task_dir))  # noqa: E731
+
+    n_configs = len(configurations)
+    click.echo(
+        f"Sweep {sid}: {n_configs} configuration(s) x {max(1, len(seed_list))} seed(s) = {len(runs)} run(s), "
+        f"mode {mode}, ranked by {select}" + (f" subject to {constraint}" if constraint else "")
+    )
+    if dry_run:
+        for run in runs:
+            seed = f" seed={run.seed}" if run.seed is not None else ""
+            status = "done" if done(run) else "to train"
+            click.echo(f"  {run.label}{seed}  {run.task_id}  ({status})")
+            click.echo("    " + json.dumps(run.overrides, sort_keys=True, default=str))
+        return
+
+    def train(run) -> bool:
+        return _train_sweep_run(module_path, class_name, task_cls, run.config) and done(run)
+
+    def start(i, run):
+        seed = f" seed {run.seed}" if run.seed is not None else ""
+        click.echo(f"=== [{i}/{len(runs)}] {run.label}{seed} → {run.task_id} ===")
+
+    luigi.task_register.Register.clear_instance_cache()
+    run_sweep(runs, train, done, keep_going=keep_going, on_start=start)
+
+    metrics = {}
+    for run in runs:
+        loaded = _load_run(run.task_dir) if run.task_dir and run.status in ("trained", "reused") else None
+        if loaded:
+            metrics[run.task_id] = loaded["best_metrics"]
+    report = [m for m in ("val_loss", "ndcg@10") if any(m in v for v in metrics.values())]
+    table = pd.DataFrame(rank_configurations(runs, metrics, select, constraint, report=report))
+    if "ndcg@10" in table.columns and "ndcg@10" not in {parse_objective(select)[0]}:
+        table = table.rename(columns={"ndcg@10": "test_ndcg@10"})
+
+    directory = os.path.join(sweeps_dir(), sid)
+    os.makedirs(directory, exist_ok=True)
+    record = {
+        "sweep_id": sid,
+        "task_class": task_class,
+        "base_config": os.path.abspath(config_path),
+        "base_config_hash": config_hash(base),
+        "base": base,
+        "grid_file": os.path.abspath(grid_path),
+        "grid": grid,
+        "mode": mode,
+        "seeds": seed_list,
+        "select": select,
+        "constraint": constraint,
+        "runs": [run.to_dict() for run in runs],
+    }
+    with open(os.path.join(directory, SWEEP_JSON), "w") as f:
+        json.dump(record, f, indent=2, default=str)
+    table.to_csv(os.path.join(directory, SWEEP_CSV), index=False)
+
+    counts = {s: sum(r.status == s for r in runs) for s in ("trained", "reused", "failed", "skipped")}
+    click.echo("\n" + ", ".join(f"{n} {s}" for s, n in counts.items() if n))
+    with pd.option_context("display.max_columns", None, "display.width", None, "display.max_colwidth", 60):
+        click.echo(table.drop(columns=["task_ids"]).to_string(index=False, float_format="{:.6g}".format))
+    click.echo(f"\nSweep → {directory}  (mars-rec results --sweep {sid})")
+    if counts["failed"]:
+        sys.exit(1)
+
+
 @cli.command("list")
 @click.option("--project", default=None, help="Filter by project name (substring match).")
 @click.option("--limit", default=20, help="Max number of runs to show.")
@@ -473,7 +672,8 @@ def list_runs(project, limit):
     default=False,
     help="Aggregate runs whose parameters differ only in `seed`: mean ± std per metric and the number of seeds.",
 )
-def results(project, metric, sort_by, limit, params, group_seeds):
+@click.option("--sweep", "sweep_name", default=None, help="Only the runs of this sweep (id or directory, see `sweep`).")
+def results(project, metric, sort_by, limit, params, group_seeds, sweep_name):
     """Compare results across training runs.
 
     Epoch metrics (``loss``, ``val_loss``, …) are those of the best epoch, the
@@ -484,6 +684,14 @@ def results(project, metric, sort_by, limit, params, group_seeds):
     import pandas as pd
 
     runs = _load_all_runs(project_filter=project)
+    if sweep_name:
+        from mars_rec.sweep import load_sweep
+
+        try:
+            task_ids = {r["task_id"] for r in load_sweep(sweep_name)["runs"] if r.get("task_id")}
+        except FileNotFoundError as exc:
+            raise click.UsageError(str(exc)) from exc
+        runs = [r for r in runs if r["task_id"] in task_ids]
 
     if not runs:
         click.echo("No training runs found.")

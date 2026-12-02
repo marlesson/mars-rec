@@ -52,6 +52,9 @@ Otherwise a typo would be ignored and the run would use the default. A run start
 same `task_id` and `params.json` as the same run given as flags. YAML files need PyYAML. TOML and JSON
 need nothing extra. `examples/synthetic/run.toml` is a complete example.
 
+To train variations of a run file (a grid, or one parameter at a time) and rank them on validation,
+use [`mars-rec sweep`](../concepts/sweeps.md).
+
 !!! info "Parameters define the task id"
     The run's `task_id` is a hash of these values. Changing any of them, `observation` included,
     produces a new run directory. See [Outputs & caching](../concepts/outputs.md).

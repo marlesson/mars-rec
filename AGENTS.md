@@ -40,12 +40,13 @@ MARS-Rec is a framework for training deep learning models for recommendation sys
 ```
 src/mars_rec/          # Framework source code (the only installable package)
   meta_config.py            # ProjectConfig, Column, IOType — central definitions
-  cli.py                    # CLI (Click): "run supervised", "run data", "task-id", "list", "results", "compare", "predict", "evaluate", "export", "visualize"
+  cli.py                    # CLI (Click): "run supervised", "run data", "task-id", "sweep", "list", "results", "compare", "predict", "evaluate", "export", "visualize"
   run_config.py             # Run files (.toml/.yaml/.json) → validated task params / Luigi config section (`run supervised --config`)
   filtering.py              # CandidateProvider / CandidateFilter — inference-time candidate pools
   inference.py              # Standalone inference + evaluation (run_inference, run_evaluate)
   export.py                 # export_model — torch.export / TorchScript / ONNX + export.json manifest (`mars-rec export`)
   selection.py              # Constrained epoch selection: monitor_constraint parsing, constrained score, select_epoch
+  sweep.py                  # `mars-rec sweep`: grid / one-at-a-time expansion, sequential runner, ranking on validation
   evaluation.py             # Offline ranking evaluation: queries, full-catalog ranking, metrics, popularity baseline, paired bootstrap CIs
   reranking.py              # Reranker interface (stateless / stateful stream replay / batch), MMR, exposure controller
   visualization.py          # Architecture visualization — single module, SVG-only.
@@ -241,7 +242,7 @@ Luigi marks tasks as DONE based on the existence of output files. For `Supervise
 
 ### 7. CLI commands
 
-The CLI exposes ten commands rooted at `mars-rec`:
+The CLI exposes eleven commands rooted at `mars-rec`:
 
 | Command | Purpose |
 |---|---|
@@ -249,7 +250,8 @@ The CLI exposes ten commands rooted at `mars-rec`:
 | `task-id [--config run.toml] [--json] [flags]` | Print the `task_id` `run supervised` would use for the same `--task-class` / `--config` / flags, without running anything (`cli.py::_build_task`, Luigi's own command-line parser, also used by `--no-cache`). `--json` adds `task_dir` and `complete` (`_SUCCESS`). |
 | `run data <module> <Task>` | Run an arbitrary Luigi task (e.g. just the data preparation). |
 | `list [--project] [--limit]` | List executed runs (date, project, model, epochs, task_id). |
-| `results [--project] [--metric] [--sort-by] [--params] [--limit] [--group-seeds]` | Compare metrics across runs; reads `params.json` + `history.csv` + `metadata.json`. Epoch metrics (including `val_<ranking metric>` columns when training monitored one) are those of the best epoch (`metadata.json` `history.best_metrics`, else `monitor_metric`/`monitor_mode` over `history.csv`), not the last. `--group-seeds` merges runs whose params differ only in `seed` into `mean ± std` rows with `n_seeds`. |
+| `sweep --config base.toml --grid sweep.toml [--mode grid\|one-at-a-time] [--seeds] [--select val_m:max] [--constraint …] [--keep-going] [--dry-run] [--name]` | Sequential tuning (`sweep.py`): grid / one-at-a-time expansion of a base run file (dotted `recommender_extra_params.<k>` keys), each run trained like `run supervised --config` (`cli._train_sweep_run`, same task ids; `_SUCCESS` runs reused), stops at the first failure unless `--keep-going`. Ranks configurations by the kept epoch's validation metric (seed means, `selection.constrained_score` with `--constraint`) and writes `OUTPUT_PATH/sweeps/<sweep_id>/{sweep.json,sweep.csv}`. |
+| `results [--project] [--metric] [--sort-by] [--params] [--limit] [--group-seeds] [--sweep ID]` | Compare metrics across runs; reads `params.json` + `history.csv` + `metadata.json`. Epoch metrics (including `val_<ranking metric>` columns when training monitored one) are those of the best epoch (`metadata.json` `history.best_metrics`, else `monitor_metric`/`monitor_mode` over `history.csv`), not the last. `--group-seeds` merges runs whose params differ only in `seed` into `mean ± std` rows with `n_seeds`. |
 | `compare --task-ids A,B[,C] [--metric ndcg@10 ...] [--test bootstrap\|permutation] [--by user\|query] [--holm] [--intersect]` | Paired significance tests between runs on the same test queries: reads `eval/<eval>/per_query.parquet` (written by the test evaluation), refuses runs with different query sets / ground truth unless `--intersect`, averages per user, prints mean difference (B − A), paired bootstrap CI and p-value per pair; `--holm` adjusts. Implemented in `stats.py` (numpy only, seeded). |
 | `predict --task-id … --data … [--top-k] [--device] [--reranker …]` | Standalone batch inference → `result.json` with top-k items per user. Implemented in `inference.run_inference`. `--reranker` re-ranks the top `--rerank-depth` items per row. |
 | `evaluate --task-id … [--data] [--name] [--metric] [--ranking-metrics] [--split]` | Re-run evaluation on original splits (Flow 1) or on an external CSV/parquet (Flow 2). Implemented in `simulation.training.run_evaluate`. Each evaluation writes to `eval/<name>/` (`test` for Flow 1, the `--data` file stem for Flow 2); only `eval/test` refreshes `metadata.json`, which is what `list/results` read. `--reranker module.Class [--reranker-params JSON] [--rerank-depth] [--rerank-block-size]` evaluates a `reranking.Reranker` applied to the model's top candidates (default name `rerank-<Class>`, `test` refused). |
