@@ -51,7 +51,7 @@ import time
 import warnings
 from contextlib import redirect_stdout
 from copy import deepcopy
-from typing import Type, Dict, Iterable, List, Optional, Tuple, Any
+from typing import Type, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Any
 import luigi
 import numpy as np
 import pandas as pd
@@ -2805,6 +2805,152 @@ def rerank_context_for_task(
     if seed is not None:
         context.rng = np.random.default_rng(seed)
     return context
+
+
+def run_rerank_grid(
+    task_dir: str,
+    grid: Any,
+    splits: Sequence[str] = ("val", "test"),
+    eval_name: str = "rerank-grid",
+    rerank_depth: int = 100,
+    rerank_block_size: int = 64,
+    select: Optional[str] = None,
+    constraint: str = "",
+    sample_size_eval: Optional[int] = None,
+    batch_size: Optional[int] = None,
+    device: Optional[str] = None,
+    enable_prefilter: bool = False,
+) -> Dict[str, Any]:
+    """Evaluate a grid of reranker configurations with one scoring pass per split.
+
+    The model scores each split's ranking queries **once**; every configuration
+    then re-ranks the same top ``rerank_depth`` candidates with a fresh reranker
+    (stateful ones replay the same stream independently). The identity
+    configuration is always evaluated first, as the reference. Writes, under
+    ``eval/<eval_name>/rerank/``:
+
+    - ``<split>/<config>/metrics.json`` and ``per_query.parquet`` (for ``mars-rec compare``);
+    - ``summary.csv``: one row per split and configuration, every ranking and group metric;
+    - ``selection.csv`` with ``select``: per family, the configuration chosen on the
+      validation split (best ``select`` objective among the configurations satisfying
+      ``constraint``) and its values on every split.
+
+    Args:
+        task_dir: Full path to the trained run.
+        grid: A grid file path, a grid mapping (:func:`mars_rec.reranking.expand_reranker_grid`)
+            or a list of :class:`~mars_rec.reranking.RerankConfig`.
+        splits: ``"val"`` and / or ``"test"``.
+        eval_name: The ``eval/<eval_name>/`` directory.
+        rerank_depth: Model candidates handed to the rerankers per query.
+        rerank_block_size: Queries per block for batch rerankers.
+        select: Objective ``"<metric>[:min|max]"`` (e.g. ``"ndcg@10:max"``) for the selection on validation.
+        constraint: Clauses ``"<metric><op><value>,..."`` the selection must satisfy (:mod:`mars_rec.selection`).
+        sample_size_eval: Override the maximum number of queries per split.
+        batch_size: Override the batch size.
+        device: Override the device.
+        enable_prefilter: Rank the project's ``CandidateProvider`` pool instead of the full catalogue.
+
+    Returns:
+        ``{"summary": DataFrame, "selection": DataFrame or None, "output_dir": str}``.
+    """
+    from mars_rec.reranking import RerankConfig, expand_reranker_grid, load_reranker_grid, select_configurations
+
+    if not os.path.isdir(task_dir):
+        raise FileNotFoundError(f"Task directory not found: {task_dir}")
+    if isinstance(grid, str):
+        configs = load_reranker_grid(grid)
+    elif isinstance(grid, Mapping):
+        configs = expand_reranker_grid(grid)
+    else:
+        configs = list(grid)
+        if not all(isinstance(c, RerankConfig) for c in configs):
+            raise TypeError("grid must be a file path, a mapping or a list of RerankConfig")
+    splits = list(dict.fromkeys(splits))
+    if not splits or set(splits) - {"val", "test"}:
+        raise ValueError(f"splits must be 'val' and / or 'test', got {splits}")
+    if select and "val" not in splits:
+        raise ValueError("selecting a configuration needs the validation split: splits=('val', 'test')")
+    validate_eval_name(eval_name)
+    if eval_name == DEFAULT_EVAL_NAME:
+        raise ValueError(f"the evaluation name {DEFAULT_EVAL_NAME!r} holds the model's own metrics")
+
+    params = get_params(task_dir)
+    for key, value in (("sample_size_eval", sample_size_eval), ("batch_size", batch_size), ("device", device)):
+        if value is not None:
+            params[key] = value
+    task = SupervisedModelTraining(**params)
+    task._source_task_dir = task_dir
+    task._enable_prefilter = bool(enable_prefilter)
+    root = os.path.join(get_eval_dir(task_dir, eval_name), "rerank")
+    cfg = task.project_config
+    rev_items = task.reverse_index_mapping[cfg.item_column.name]
+    rev_users = task.reverse_index_mapping[cfg.user_column.name]
+    groups = task._ranking_item_groups()
+
+    rows: List[Dict[str, Any]] = []
+    for split in splits:
+        if split == "val":
+            frame, history = task.val_data_frame, task._ranking_history(include_validation=False)
+        else:
+            frame, history = task.test_data_frame, task._ranking_history()
+        if len(frame) == 0:
+            raise ValueError(f"the run has no {split} split to evaluate the grid on")
+        banner(f"Reranker grid — {split} ({len(configs)} configurations)", logger=logger)
+        queries, query_rows, provider, source = task._prepare_ranking_queries(
+            frame, task.sample_size_eval, split, "sample_size_eval"
+        )
+        scores, candidates = task._score_ranking_queries(query_rows, provider)  # once per split
+        timestamps = task._ranking_timestamps(frame, queries)
+        for config in configs:
+            reranker = config.build()
+            result = evaluate_rankings(
+                queries,
+                scores,
+                candidates,
+                ks=DEFAULT_KS,
+                history=history,
+                n_catalog_items=len(task._full_catalog_idx()),
+                candidate_source=source,
+                seed=task.seed,
+                reranker=reranker,
+                rerank_context=task._rerank_context(reranker),
+                rerank_depth=rerank_depth,
+                rerank_block_size=rerank_block_size,
+                timestamps=timestamps,
+                groups=groups,
+            )
+            out_dir = os.path.join(root, split, config.name)
+            task._eval_output_dir = out_dir
+            task._save_eval_results(
+                {
+                    "ranking_metrics": result.metrics,
+                    "ranking_baseline": result.baseline_metrics,
+                    "ranking_protocol": result.protocol,
+                    "rerank_config": {"name": config.name, "family": config.family, "split": split},
+                }
+            )
+            task._save_per_query_metrics(result, rev_users, rev_items)
+            rows.append(
+                {
+                    "split": split,
+                    "config": config.name,
+                    "family": config.family,
+                    "reranker": config.reranker,
+                    "params": json.dumps(config.params, sort_keys=True, default=str),
+                    **result.metrics,
+                }
+            )
+            logger.info("  %-40s ndcg@10=%.4f", config.name, result.metrics.get("ndcg@10", float("nan")))
+
+    summary = pd.DataFrame(rows)
+    os.makedirs(root, exist_ok=True)
+    summary.to_csv(os.path.join(root, "summary.csv"), index=False)
+    selection = None
+    if select:
+        selection = select_configurations(summary, select, constraint, select_on="val")
+        selection.to_csv(os.path.join(root, "selection.csv"), index=False)
+    logger.info("Reranker grid → %s", root)
+    return {"summary": summary, "selection": selection, "output_dir": root}
 
 
 def run_evaluate(

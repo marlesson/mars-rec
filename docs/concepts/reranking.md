@@ -6,6 +6,8 @@ target share of the exposure over many requests). Rerankers run in two places:
 
 - `mars-rec evaluate --reranker …` evaluates the re-ranked lists with the full
   [ranking protocol](evaluation.md) and writes them to their own `eval/<name>/` directory;
+- `mars-rec evaluate --reranker-grid …` evaluates a grid of configurations with one scoring pass and
+  picks one per family on validation ([grids](#grids-and-validation-based-selection));
 - `mars-rec predict --reranker …` re-ranks the served top-k.
 
 ```bash
@@ -34,6 +36,69 @@ model's own numbers. The reranker class, its parameters, the depth and the repla
 under `ranking_protocol.reranker` in `metrics.json`, next to the re-ranked `ranking_metrics`. Compare
 them with `eval/test/metrics.json` to see what the re-ranking costs in accuracy and buys in
 diversity, coverage or exposure.
+
+## Grids and validation-based selection
+
+Comparing rerankers, or tuning one, means evaluating many configurations on the same lists.
+`--reranker-grid` does this with **one model scoring pass per split**: every configuration re-ranks
+the same top `--rerank-depth` candidates, each with a fresh reranker instance (stateful ones replay
+the same stream independently). Each grid row is identical to a single `--reranker` evaluation of
+that configuration.
+
+```toml
+# grid.toml: one [[rerankers]] entry per family, list values are swept (Cartesian product)
+[[rerankers]]
+name = "mmr"
+reranker = "mars_rec.reranking.MMRReranker"
+params = { similarity_column = "genre", lambda_ = [0.3, 0.5, 0.7, 0.9] }
+
+[[rerankers]]
+name = "fair"
+reranker = "mars_rec.reranking.ExposureControllerReranker"
+params = { group_column = "genre", strength = [0.5, 1.0, 2.0, 5.0] }
+```
+
+```bash
+mars-rec evaluate --task-id <TASK_ID> --reranker-grid grid.toml \
+  --select 'ndcg@10:max' --constraint 'exposure_tv@10<=0.05'
+```
+
+- The file can be TOML, YAML or JSON. It holds either one entry (`reranker`, `params`, `name`) or a
+  `rerankers` list. A list-valued parameter is a list of values to try. Write a parameter that is
+  itself a list as `[[...]]`.
+- Configurations are named `<name>__<param>=<value>_...`, using only the swept parameters
+  (`mmr__lambda_=0.7`). `name` (by default the class name) is the configuration's **family**.
+- An `identity` configuration ([`IdentityReranker`][mars_rec.reranking.IdentityReranker]) is always
+  evaluated first. It is the model's own ranking, so it serves as the reference.
+- `--split all` (the default) evaluates both splits. The validation split uses train interactions as
+  the seen items, and the test split uses train and validation, as in the training's evaluation.
+
+Group exposure metrics (`exposure_tv@k`, `group_share_<g>@k`, ...) need the run's
+`ranking_item_group_column` (see [evaluation](evaluation.md)).
+
+**Selection.** Picking the configuration on test numbers overfits the test set. `--select` instead
+chooses one configuration **per family** on the **validation** split: the best objective among the
+configurations that satisfy `--constraint`, with the same rule as
+[constrained epoch selection](evaluation.md) (when none is feasible, the closest one, flagged
+`feasible=False`). The chosen configuration is then reported on test.
+
+The grid writes to `eval/<name>/rerank/`, where `--name` defaults to `rerank-grid`:
+
+| File | Content |
+|---|---|
+| `summary.csv` | One row per split and configuration: `split`, `config`, `family`, `reranker`, `params` and every ranking / group metric. |
+| `selection.csv` | With `--select`: per family, the chosen `config`, `feasible`, and its `val_<metric>` / `test_<metric>` values. |
+| `<split>/<config>/metrics.json`, `per_query.parquet` | The full evaluation of one configuration. |
+
+Paired significance tests between configurations of one run use `mars-rec compare --grid`:
+
+```bash
+mars-rec compare --task-ids <TASK_ID> --grid rerank-grid \
+  --configs identity,fair__strength=2 --metric ndcg@10 --grid-split test
+```
+
+In Python, use [`run_rerank_grid`][mars_rec.simulation.training.run_rerank_grid] with a path, a
+mapping or a list of [`RerankConfig`][mars_rec.reranking.RerankConfig].
 
 ## Kinds of rerankers
 

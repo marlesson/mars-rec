@@ -29,7 +29,7 @@ import os
 import subprocess
 import sys
 from datetime import datetime
-from typing import Tuple
+from typing import Optional, Tuple
 
 import click
 
@@ -644,8 +644,12 @@ def _reranker_options(fn):
     return fn
 
 
-def _load_per_query(task_id: str, eval_name: str):
-    """``eval/<eval_name>/per_query.parquet`` of a run, as a DataFrame."""
+def _load_per_query(task_id: str, eval_name: str, grid_config: Optional[Tuple[str, str]] = None):
+    """``eval/<eval_name>/per_query.parquet`` of a run, as a DataFrame.
+
+    With ``grid_config=(split, config)``, the file of one configuration of a reranker
+    grid: ``eval/<eval_name>/rerank/<split>/<config>/per_query.parquet``.
+    """
     import pandas as pd
 
     from mars_rec.utils.files import get_eval_dir, get_per_query_path
@@ -653,11 +657,19 @@ def _load_per_query(task_id: str, eval_name: str):
     task_dir = task_id if os.path.isdir(task_id) else os.path.join(_get_results_dir(), task_id)
     if not os.path.isdir(task_dir):
         raise click.UsageError(f"run {task_id!r} not found under {_get_results_dir()}")
-    path = get_per_query_path(get_eval_dir(task_dir, eval_name))
+    eval_dir = get_eval_dir(task_dir, eval_name)
+    if grid_config is not None:
+        eval_dir = os.path.join(eval_dir, "rerank", *grid_config)
+    path = get_per_query_path(eval_dir)
     if not os.path.exists(path):
+        hint = (
+            f"mars-rec evaluate --task-id {task_id} --reranker-grid <grid> --name {eval_name}"
+            if grid_config is not None
+            else f"mars-rec evaluate --task-id {task_id} --ranking-metrics"
+        )
         raise click.UsageError(
             f"{path} does not exist: run {task_id} has no per-query ranking metrics for eval {eval_name!r}. "
-            f"Re-run: mars-rec evaluate --task-id {task_id} --ranking-metrics"
+            f"Re-run: {hint}"
         )
     frame = pd.read_parquet(path)
     if frame.duplicated(["user", "query"]).any():
@@ -695,7 +707,11 @@ def _align_per_query(frames: dict, intersect: bool):
 
 
 @cli.command("compare")
-@click.option("--task-ids", required=True, help="Comma-separated task ids (two or more), compared pairwise.")
+@click.option(
+    "--task-ids",
+    required=True,
+    help="Comma-separated task ids (two or more), compared pairwise. With --grid: the one run whose grid to compare.",
+)
 @click.option(
     "--metric",
     "metrics",
@@ -728,7 +744,36 @@ def _align_per_query(frames: dict, intersect: bool):
     "--intersect", is_flag=True, default=False, help="Compare on the queries every run has, instead of failing."
 )
 @click.option("--json", "as_json", is_flag=True, default=False, help="Print the results as JSON.")
-def compare(task_ids, metrics, eval_name, test_name, n_resamples, level, seed, by, holm, intersect, as_json):
+@click.option(
+    "--grid",
+    "grid_name",
+    default=None,
+    help="Compare configurations of a reranker grid of one run (eval/<grid>/rerank/), see --configs.",
+)
+@click.option("--configs", default=None, help="With --grid: comma-separated configuration names (two or more).")
+@click.option(
+    "--grid-split",
+    type=click.Choice(["val", "test"]),
+    default="test",
+    show_default=True,
+    help="With --grid: the split whose per-query metrics are compared.",
+)
+def compare(
+    task_ids,
+    metrics,
+    eval_name,
+    test_name,
+    n_resamples,
+    level,
+    seed,
+    by,
+    holm,
+    intersect,
+    as_json,
+    grid_name,
+    configs,
+    grid_split,
+):
     """Paired significance tests between runs evaluated on the same test queries.
 
     Reads ``eval/<eval>/per_query.parquet`` of each run (written by the test
@@ -738,6 +783,10 @@ def compare(task_ids, metrics, eval_name, test_name, n_resamples, level, seed, b
     difference ``B - A`` with its paired bootstrap interval, and the two-sided
     p-value. Runs evaluated on different queries are refused (see
     ``--intersect``). See :mod:`mars_rec.stats`.
+
+    With ``--grid NAME --configs a,b``, the units compared are configurations of
+    one run's reranker grid (``mars-rec evaluate --reranker-grid``), on the
+    ``--grid-split`` queries.
     """
     import itertools
 
@@ -746,9 +795,21 @@ def compare(task_ids, metrics, eval_name, test_name, n_resamples, level, seed, b
     from mars_rec.stats import PAIRED_TESTS, holm as holm_adjust, per_user_means
 
     ids = [t.strip() for t in task_ids.split(",") if t.strip()]
-    if len(ids) < 2 or len(set(ids)) != len(ids):
-        raise click.BadParameter("give two or more distinct task ids", param_hint="--task-ids")
-    aligned = _align_per_query({t: _load_per_query(t, eval_name) for t in ids}, intersect)
+    if grid_name is not None:
+        if len(ids) != 1:
+            raise click.BadParameter("--grid compares the configurations of one run", param_hint="--task-ids")
+        run = ids[0]
+        ids = [c.strip() for c in (configs or "").split(",") if c.strip()]
+        if len(ids) < 2 or len(set(ids)) != len(ids):
+            raise click.BadParameter("give two or more distinct configuration names", param_hint="--configs")
+        frames = {c: _load_per_query(run, grid_name, (grid_split, c)) for c in ids}
+    else:
+        if configs is not None:
+            raise click.BadParameter("--configs needs --grid", param_hint="--configs")
+        if len(ids) < 2 or len(set(ids)) != len(ids):
+            raise click.BadParameter("give two or more distinct task ids", param_hint="--task-ids")
+        frames = {t: _load_per_query(t, eval_name) for t in ids}
+    aligned = _align_per_query(frames, intersect)
     reference = aligned[ids[0]]
     for metric in metrics:
         if metric not in reference.columns:
@@ -917,6 +978,73 @@ def export(model_dir, task_id, fmt, output, data, batch_size, device):
     click.echo(f"Manifest: {os.path.join(target, 'export.json')}")
 
 
+def _evaluate_reranker_grid(
+    model_dir,
+    grid_path,
+    *,
+    data,
+    reranker,
+    output,
+    split,
+    eval_name,
+    select_objective,
+    constraint,
+    rerank_depth,
+    rerank_block_size,
+    sample_size_eval,
+    batch_size,
+    device,
+    prefilter,
+):
+    """``mars-rec evaluate --reranker-grid``: run the grid and print its summary / selection."""
+    import pandas as pd
+
+    from mars_rec.simulation.training import run_rerank_grid
+
+    try:
+        if not os.path.isfile(grid_path):
+            raise ValueError(f"Reranker grid file not found: {grid_path}")
+        if data is not None:
+            raise ValueError("--reranker-grid evaluates the run's own val / test splits: drop --data.")
+        if reranker is not None:
+            raise ValueError("--reranker-grid and --reranker are exclusive: put the reranker in the grid.")
+        if output is not None:
+            raise ValueError("--reranker-grid writes to <task_dir>/eval/<name>/rerank/: use --name, not --output.")
+        if constraint and not select_objective:
+            raise ValueError("--constraint needs --select (the objective the constraint bounds).")
+        splits = ("val", "test") if split == "all" else (split,)
+        result = run_rerank_grid(
+            model_dir,
+            grid_path,
+            splits=splits,
+            eval_name=eval_name or "rerank-grid",
+            rerank_depth=rerank_depth,
+            rerank_block_size=rerank_block_size,
+            select=select_objective,
+            constraint=constraint,
+            sample_size_eval=sample_size_eval,
+            batch_size=batch_size,
+            device=device,
+            enable_prefilter=prefilter,
+        )
+    except (ValueError, TypeError) as exc:
+        click.echo(f"Error: {exc}", err=True)
+        raise SystemExit(1)
+
+    summary = result["summary"]
+    shown = [c for c in ("ndcg@10", "recall@10", "coverage@10", "gini@10") if c in summary.columns]
+    shown += [c for c in summary.columns if c.startswith(("exposure", "group")) and c.endswith("@10")]
+    click.echo("\n" + "=" * 60)
+    click.echo(f"RERANKER GRID ({summary['config'].nunique()} configurations)")
+    click.echo("=" * 60)
+    with pd.option_context("display.width", 200, "display.max_columns", None):
+        click.echo(summary[["split", "config"] + shown].to_string(index=False, float_format="{:.4f}".format))
+        if result["selection"] is not None:
+            click.echo("\nSelected on validation" + (f" (subject to {constraint})" if constraint else "") + ":")
+            click.echo(result["selection"].to_string(index=False, float_format="{:.4f}".format))
+    click.echo(f"\nArtifacts: {result['output_dir']}")
+
+
 @cli.command("evaluate")
 @click.option("--model-dir", required=False, default=None, help="Full path to the model task directory.")
 @click.option(
@@ -970,6 +1098,25 @@ def export(model_dir, task_id, fmt, output, data, batch_size, device):
     show_default=True,
     help="Queries per block for batch rerankers.",
 )
+@click.option(
+    "--reranker-grid",
+    default=None,
+    help="Run file (.toml/.yaml/.json) of reranker configurations to evaluate with one scoring pass per split "
+    "(see docs/concepts/reranking.md). Written to <task_dir>/eval/<name or rerank-grid>/rerank/.",
+)
+@click.option(
+    "--select",
+    "select_objective",
+    default=None,
+    help="With --reranker-grid: per family, pick the configuration with the best '<metric>[:min|max]' on the "
+    "validation split (e.g. 'ndcg@10:max') and report it on test.",
+)
+@click.option(
+    "--constraint",
+    default="",
+    help="With --select: clauses the chosen configuration must satisfy on validation "
+    "(e.g. 'exposure_tv@10<=0.05,coverage@10>=0.2').",
+)
 def evaluate_cmd(
     model_dir,
     task_id,
@@ -987,6 +1134,9 @@ def evaluate_cmd(
     reranker_params,
     rerank_depth,
     rerank_block_size,
+    reranker_grid,
+    select_objective,
+    constraint,
 ):
     """Re-run evaluation on training splits or on a new external dataset.
 
@@ -1002,6 +1152,11 @@ def evaluate_cmd(
     Re-ranked (written to <task_dir>/eval/rerank-MMRReranker/; metadata.json untouched):
       mars-rec evaluate --task-id <ID> --reranker mars_rec.reranking.MMRReranker \\
         --reranker-params '{"similarity_column": "genre", "lambda_": 0.7}'
+
+    \b
+    Reranker grid, chosen on validation under a constraint (eval/rerank-grid/rerank/):
+      mars-rec evaluate --task-id <ID> --reranker-grid grid.toml \\
+        --select 'ndcg@10:max' --constraint 'exposure_tv@10<=0.05'
     """
     import sys
 
@@ -1022,6 +1177,29 @@ def evaluate_cmd(
 
     if data is not None and not os.path.isfile(data):
         click.echo(f"Error: Data file not found: {data}", err=True)
+        raise SystemExit(1)
+
+    if reranker_grid is not None:
+        _evaluate_reranker_grid(
+            model_dir,
+            reranker_grid,
+            data=data,
+            reranker=reranker,
+            output=output,
+            split=split,
+            eval_name=eval_name,
+            select_objective=select_objective,
+            constraint=constraint,
+            rerank_depth=rerank_depth,
+            rerank_block_size=rerank_block_size,
+            sample_size_eval=sample_size_eval,
+            batch_size=batch_size,
+            device=device,
+            prefilter=prefilter,
+        )
+        return
+    if select_objective or constraint:
+        click.echo("Error: --select / --constraint need --reranker-grid.", err=True)
         raise SystemExit(1)
 
     from mars_rec.simulation.training import run_evaluate
