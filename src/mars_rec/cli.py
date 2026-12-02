@@ -75,11 +75,29 @@ def _import_task_class(module_path: str, class_name: str):
     return getattr(importlib.import_module(module_path), class_name)
 
 
-def _write_run_config(config_path: str, task_cls, quiet: bool = False) -> str:
+def _seed_from_args(args: Tuple[str]):
+    """The ``--seed N`` / ``--seed=N`` value among forwarded task flags (``None`` when absent)."""
+    for i, arg in enumerate(args):
+        value = (
+            arg.split("=", 1)[1]
+            if arg.startswith("--seed=")
+            else (args[i + 1] if arg == "--seed" and i + 1 < len(args) else None)
+        )
+        if value is not None:
+            try:
+                return int(value)
+            except ValueError as e:
+                raise click.BadParameter(f"--seed expects an integer, got {value!r}") from e
+    return None
+
+
+def _write_run_config(config_path: str, task_cls, quiet: bool = False, seed=None) -> str:
     """Validate a run file and write it as a temporary Luigi config; return its path.
 
-    The caller deletes the file. It is also registered with the in-process
-    Luigi configuration so ``--no-cache`` builds the same task.
+    ``${run:...}`` references are resolved with ``seed`` (the run's ``--seed``), so
+    each seed of ``--seeds`` depends on the referenced run with the same seed. The
+    caller deletes the file. It is also registered with the in-process Luigi
+    configuration so ``--no-cache`` builds the same task.
     """
     import tempfile
 
@@ -88,7 +106,7 @@ def _write_run_config(config_path: str, task_cls, quiet: bool = False) -> str:
     from mars_rec.run_config import RunConfigError, load_run_config, to_luigi_config
 
     try:
-        config = load_run_config(config_path, task_cls)
+        config = load_run_config(config_path, task_cls, seed=seed)
     except RunConfigError as e:
         raise click.UsageError(str(e)) from e
     text = to_luigi_config(config, task_cls, base_config_path=os.environ.get("LUIGI_CONFIG_PATH"))
@@ -343,22 +361,26 @@ def supervised(no_cache: bool, task_class: str, config_path: str, seeds: str, ar
     """
     module_path, class_name = _split_task_class(task_class)
     seed_list = _parse_seeds(seeds, args) if seeds else [None]
-    luigi_config_path = None
-    if config_path:
-        luigi_config_path = _write_run_config(config_path, _import_task_class(module_path, class_name))
-    try:
-        for i, seed in enumerate(seed_list, 1):
-            run_args = (*args, "--seed", str(seed)) if seed is not None else tuple(args)
-            if seed is not None:
-                click.echo(f"=== seed {seed} ({i}/{len(seed_list)}) ===")
+    task_cls = _import_task_class(module_path, class_name) if config_path else None
+    for i, seed in enumerate(seed_list, 1):
+        run_args = (*args, "--seed", str(seed)) if seed is not None else tuple(args)
+        if seed is not None:
+            click.echo(f"=== seed {seed} ({i}/{len(seed_list)}) ===")
+        # Written per seed: ${run:...} references resolve to the referenced run with this seed.
+        luigi_config_path = (
+            _write_run_config(config_path, task_cls, quiet=i > 1, seed=_seed_from_args(run_args))
+            if config_path
+            else None
+        )
+        try:
             if no_cache:
                 _invalidate_supervised_cache(run_args, module_path=module_path, class_name=class_name)
             _run_luigi([module_path, class_name, *run_args], luigi_config_path=luigi_config_path)
-        if len(seed_list) > 1:
-            click.echo(f"Finished {len(seed_list)} seeds. Compare them with: mars-rec results --group-seeds")
-    finally:
-        if luigi_config_path:
-            os.remove(luigi_config_path)
+        finally:
+            if luigi_config_path:
+                os.remove(luigi_config_path)
+    if len(seed_list) > 1:
+        click.echo(f"Finished {len(seed_list)} seeds. Compare them with: mars-rec results --group-seeds")
 
 
 @cli.command(
@@ -393,7 +415,9 @@ def task_id_cmd(task_class: str, config_path: str, as_json: bool, args: Tuple[st
     config_paths = list(type(luigi.configuration.get_config())._config_paths)
     luigi_config_path = None
     if config_path:
-        luigi_config_path = _write_run_config(config_path, _import_task_class(module_path, class_name), quiet=True)
+        luigi_config_path = _write_run_config(
+            config_path, _import_task_class(module_path, class_name), quiet=True, seed=_seed_from_args(args)
+        )
     try:
         task = _build_task(args, module_path, class_name)
     except click.UsageError:
@@ -418,10 +442,30 @@ def task_id_cmd(task_class: str, config_path: str, as_json: bool, args: Tuple[st
                 "task_family": task.get_task_family(),
                 "task_dir": task_dir,
                 "complete": bool(task_dir and os.path.isdir(task_dir) and is_complete_run(task_dir)),
+                "run_references": _reference_summary(task),
             },
             indent=2,
         )
     )
+
+
+def _reference_summary(task) -> dict:
+    """``{key: {"task_id", "task_dir", "complete", "run_references"}}`` of a task's referenced runs (recursive)."""
+    from mars_rec.utils.files import is_complete_run
+
+    out = {}
+    refs = getattr(task, "run_references", None) or {}
+    if not refs:
+        return out
+    for key, ref_task in zip(refs, task.referenced_tasks()):
+        ref_dir = getattr(ref_task, "task_dir", None)
+        out[key] = {
+            "task_id": ref_task.task_id,
+            "task_dir": ref_dir,
+            "complete": bool(ref_dir and os.path.isdir(ref_dir) and is_complete_run(ref_dir)),
+            "run_references": _reference_summary(ref_task),
+        }
+    return out
 
 
 @run.command(
@@ -529,6 +573,7 @@ def sweep_cmd(task_class, config_path, grid_path, mode, seeds, select, constrain
         RunConfigError,
         load_run_config,
         read_run_config,
+        resolve_run_references,
         validate_run_config,
     )
     from mars_rec.selection import parse_constraints
@@ -549,7 +594,7 @@ def sweep_cmd(task_class, config_path, grid_path, mode, seeds, select, constrain
     module_path, class_name = _split_task_class(task_class)
     task_cls = _import_task_class(module_path, class_name)
     try:
-        base = load_run_config(config_path, task_cls)
+        base = load_run_config(config_path, task_cls, resolve=False)  # references resolve per run (seed)
         grid = read_run_config(grid_path)
         seed_list = _parse_seeds(seeds, ()) if seeds else []
         if "seed" in grid:
@@ -563,6 +608,13 @@ def sweep_cmd(task_class, config_path, grid_path, mode, seeds, select, constrain
             config = validate_run_config(config, task_cls, source=f"{grid_path} ({label})")
             for seed in seed_list or [None]:
                 run_config = {**config, "seed": seed} if seed is not None else dict(config)
+                run_config = validate_run_config(
+                    resolve_run_references(
+                        run_config, task_cls, base_dir=os.path.dirname(os.path.abspath(config_path))
+                    ),
+                    task_cls,
+                    source=f"{grid_path} ({label})",
+                )
                 runs.append(SweepRun(label, overrides, run_config, seed=seed))
     except (RunConfigError, ValueError) as exc:
         raise click.UsageError(str(exc)) from exc
@@ -584,6 +636,8 @@ def sweep_cmd(task_class, config_path, grid_path, mode, seeds, select, constrain
             status = "done" if done(run) else "to train"
             click.echo(f"  {run.label}{seed}  {run.task_id}  ({status})")
             click.echo("    " + json.dumps(run.overrides, sort_keys=True, default=str))
+            for key, ref in _reference_summary(task_cls(**run.config)).items():
+                click.echo(f"    requires {key}: {ref['task_id']} ({'done' if ref['complete'] else 'to train'})")
         return
 
     def train(run) -> bool:

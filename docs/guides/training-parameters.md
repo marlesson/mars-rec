@@ -73,6 +73,43 @@ mars-rec task-id --config run.toml --seed 7 --json
 `complete` is `true` once the run has written its `_SUCCESS` marker. The command creates no directory
 and does not start Luigi.
 
+### Runs that use another run
+
+A model sometimes needs the output of another run: a teacher for distillation, pretrained
+embeddings, a candidate generator. Point to that run's file with `${run:<file>}` in
+`recommender_extra_params`. The model receives the referenced run's directory:
+
+```toml
+# student.toml
+project = "examples.movielens.config.movielens"
+recommender_module_class = "my_project.model.Student"
+
+[recommender_extra_params]
+n_factors = 16
+teacher_dir = "${run:teacher.toml}"            # the run of teacher.toml with this run's seed
+encoder_dir = "${run:encoder.toml?seed=42}"     # always the seed-42 run of encoder.toml
+```
+
+```bash
+mars-rec run supervised --config student.toml --seeds 1,2,3
+```
+
+- The path is relative to the file that holds the reference. Referenced files may reference
+  other files; a cycle is an error.
+- The referenced run gets **this run's seed**, so `--seeds 1,2,3` pairs each student with the teacher
+  of the same seed. Pin parameters with a query string: `?seed=42&epochs=5`. Nothing else is
+  passed on: the referenced file defines its own run.
+- The referenced run is a Luigi dependency. It is trained first when it has no `_SUCCESS` marker
+  and reused when it has.
+- The run records each reference (task family, task id and parameters) in `run_references`, and the
+  value becomes the placeholder `run-ref://<key>`. The model, `predict`, `export` and `visualize`
+  receive `OUTPUT_PATH/models/<family>/results/<task_id>`, so moving the outputs does not change
+  the task id. Changing the referenced file changes the dependent run's task id.
+- References are only allowed in `recommender_extra_params`, and they must be the whole value.
+
+`mars-rec task-id --json` lists the referenced runs (`run_references`, with their task ids and
+whether they are complete), and `mars-rec sweep --dry-run` prints them for each configuration.
+
 ## Project and model
 
 | Parameter | Default | Description |

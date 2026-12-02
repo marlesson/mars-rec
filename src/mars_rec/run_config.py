@@ -26,6 +26,16 @@ with the parameter name, instead of being silently ignored by Luigi.
 
 The parameters end up in ``params.json`` and in the task id exactly as if
 they had been passed as flags. ``.yaml`` / ``.yml`` files need PyYAML.
+
+**References to other runs.** A value of ``recommender_extra_params`` can be
+``"${run:other.toml}"`` (path relative to the referencing file): the run that
+file defines, with **this run's seed** unless pinned (``"${run:other.toml?seed=42}"``;
+any parameter can be pinned the same way). :func:`resolve_run_references` records
+the referenced run in the ``run_references`` parameter (its task id and
+significant parameters, so the dependent's task id changes when the referenced
+run does) and leaves a placeholder that the model receives as the referenced
+run's directory (:func:`resolve_run_placeholders`). The training requires the
+referenced runs, so Luigi trains them first, or reuses them.
 """
 
 from __future__ import annotations
@@ -35,7 +45,9 @@ import difflib
 import io
 import json
 import os
-from typing import Any, Dict, Mapping, Optional, Type
+import re
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Type
+from urllib.parse import parse_qsl
 
 import luigi
 
@@ -132,19 +144,218 @@ def validate_run_config(
     return normalised
 
 
-def load_run_config(path: str, task_cls: Optional[Type[luigi.Task]] = None) -> Dict[str, Any]:
+def load_run_config(
+    path: str, task_cls: Optional[Type[luigi.Task]] = None, seed: Optional[int] = None, resolve: bool = True
+) -> Dict[str, Any]:
     """Read and validate a run file; the result can be passed as ``task_cls(**config)``.
 
     :param path: ``.toml``, ``.yaml`` / ``.yml`` or ``.json`` run file.
     :param task_cls: Task to validate against. Defaults to
         :class:`~mars_rec.simulation.training.SupervisedModelTraining`.
-    :raises RunConfigError: see :func:`read_run_config` and :func:`validate_run_config`.
+    :param seed: The run's seed when it is given outside the file (``--seed`` / ``--seeds``):
+        referenced runs (``${run:...}``) take it unless they pin their own.
+    :param resolve: Resolve ``${run:...}`` references (:func:`resolve_run_references`).
+        ``False`` keeps them as written (e.g. a sweep resolves them per run).
+    :raises RunConfigError: see :func:`read_run_config`, :func:`validate_run_config` and
+        :func:`resolve_run_references`.
     """
     if task_cls is None:
         from mars_rec.simulation.training import SupervisedModelTraining
 
         task_cls = SupervisedModelTraining
-    return validate_run_config(read_run_config(path), task_cls, source=path)
+    raw = read_run_config(path)
+    if resolve:
+        raw = resolve_run_references(
+            raw,
+            task_cls,
+            base_dir=os.path.dirname(os.path.abspath(path)),
+            seed=seed,
+            _stack=(os.path.realpath(path),),
+        )
+    return validate_run_config(raw, task_cls, source=path)
+
+
+# ---------------------------------------------------------------------------
+# References to other runs
+# ---------------------------------------------------------------------------
+
+#: Parameter holding the resolved references (``{key: {"task_family", "task_id", "params"}}``).
+REFERENCES_PARAM = "run_references"
+#: Parameters whose values may hold ``${run:...}`` references (the model's own parameters).
+REFERENCE_PARAMS = ("recommender_extra_params",)
+
+_REFERENCE = re.compile(r"^\$\{run:([^}?]+)(?:\?([^}]*))?\}$")
+#: Stored form of a resolved reference (not ``${...}``: Luigi's config parser reads that as an
+#: environment variable when the run file becomes the task's Luigi section).
+PLACEHOLDER_PREFIX = "run-ref://"
+_PLACEHOLDER = re.compile(r"^run-ref://(.+)$")
+
+
+def _default(param: luigi.Parameter) -> Any:
+    from luigi.parameter import _no_value
+
+    return _no_value if param._default is _no_value else param._default
+
+
+def build_task(task_cls: Type[luigi.Task], config: Mapping[str, Any], inherit_from: Optional[luigi.Task] = None):
+    """``task_cls(**kwargs)`` with **every** parameter explicit: ``config``, else the class default.
+
+    Luigi would otherwise read missing parameters from the task's section of the
+    Luigi configuration, which ``run supervised --config`` fills with the
+    *dependent* run's file: a referenced run would silently inherit it. Insignificant
+    parameters (device, resume, ...) are taken from ``inherit_from`` when given.
+
+    :raises RunConfigError: when a parameter without default is missing.
+    """
+    from luigi.parameter import _no_value
+
+    kwargs: Dict[str, Any] = {}
+    for name, param in task_cls.get_params():
+        if name in config:
+            kwargs[name] = config[name]
+        elif not param.significant and inherit_from is not None:
+            kwargs[name] = getattr(inherit_from, name)
+        elif _default(param) is not _no_value:
+            kwargs[name] = _default(param)
+        else:
+            raise RunConfigError(f"{task_cls.__name__}: parameter {name!r} has no value and no default")
+    return task_cls(**kwargs)
+
+
+def _default_seed(task_cls: Type[luigi.Task]) -> Optional[int]:
+    params = _task_params(task_cls)
+    return _default(params["seed"]) if "seed" in params else None
+
+
+def resolve_run_references(
+    config: Mapping[str, Any],
+    task_cls: Type[luigi.Task],
+    base_dir: str = ".",
+    seed: Optional[int] = None,
+    _stack: Tuple[str, ...] = (),
+) -> Dict[str, Any]:
+    """Replace the ``${run:<file>[?param=value&...]}`` values of ``config`` with placeholders.
+
+    Each referenced file (relative to ``base_dir``) is read, its own references
+    resolved recursively, pinned parameters applied and, unless pinned, ``seed`` set
+    to this run's seed (``seed`` argument, else ``config["seed"]``, else the
+    task's default). The referenced task is built with every parameter explicit
+    (:func:`build_task`) and recorded under ``config["run_references"][key]``
+    (task family, task id and significant parameters); the value becomes
+    ``"run-ref://<key>"``, which :func:`resolve_run_placeholders` turns into the
+    referenced run's directory. ``key`` is the referenced file's stem (made unique).
+
+    :raises RunConfigError: a reference outside ``recommender_extra_params``, not the
+        whole value, a missing file, a cycle, or an unknown pinned parameter.
+    """
+    params = _task_params(task_cls)
+    if seed is None:
+        seed = config.get("seed", _default_seed(task_cls))
+    references: Dict[str, Any] = dict(config.get(REFERENCES_PARAM) or {})
+    by_task: Dict[str, str] = {ref["task_id"]: key for key, ref in references.items()}
+
+    def resolve_one(target: str, query: Optional[str], where: str) -> str:
+        path = target if os.path.isabs(target) else os.path.join(base_dir, target)
+        if not os.path.exists(path) and os.path.exists(target):
+            path = target
+        if not os.path.exists(path):
+            raise RunConfigError(f"{where}: referenced run file {target!r} not found (relative to {base_dir})")
+        real = os.path.realpath(path)
+        if real in _stack:
+            chain = " -> ".join(os.path.basename(p) for p in _stack + (real,))
+            raise RunConfigError(f"{where}: circular run reference ({chain})")
+        pins: Dict[str, Any] = {}
+        for name, value in parse_qsl(query or "", keep_blank_values=True):
+            name = name.replace("-", "_")
+            if name not in params:
+                raise RunConfigError(f"{where}: unknown parameter {name!r} pinned in {target!r}")
+            try:
+                pins[name] = params[name].parse(value)
+            except Exception as e:  # noqa: BLE001 — each Parameter raises its own error
+                raise RunConfigError(f"{where}: invalid pinned value {name}={value!r} ({e})") from e
+        raw = {**read_run_config(path), **pins}
+        if "seed" not in pins and seed is not None:
+            raw["seed"] = seed
+        resolved = resolve_run_references(
+            raw, task_cls, base_dir=os.path.dirname(real), seed=raw.get("seed"), _stack=_stack + (real,)
+        )
+        task = build_task(task_cls, validate_run_config(resolved, task_cls, source=path))
+        if task.task_id in by_task:
+            return by_task[task.task_id]
+        key = stem = os.path.splitext(os.path.basename(path))[0]
+        n = 2
+        while key in references:
+            key, n = f"{stem}_{n}", n + 1
+        references[key] = {
+            "task_family": task.get_task_family(),
+            "task_id": task.task_id,
+            "params": task.to_str_params(only_significant=True),
+        }
+        by_task[task.task_id] = key
+        return key
+
+    def walk(value: Any, where: str, allowed: bool) -> Any:
+        if isinstance(value, Mapping):
+            return {k: walk(v, f"{where}.{k}", allowed) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [walk(v, f"{where}[{i}]", allowed) for i, v in enumerate(value)]
+        if isinstance(value, str) and "${run:" in value:
+            match = _REFERENCE.match(value.strip())
+            if not match:
+                raise RunConfigError(f"{where}: a run reference must be the whole value, got {value!r}")
+            if not allowed:
+                raise RunConfigError(
+                    f"{where}: run references are only allowed in {', '.join(REFERENCE_PARAMS)} "
+                    "(the model receives the referenced run's directory)"
+                )
+            return PLACEHOLDER_PREFIX + resolve_one(match.group(1).strip(), match.group(2), where)
+        return value
+
+    out = {k: walk(v, str(k), str(k).replace("-", "_") in REFERENCE_PARAMS) for k, v in config.items()}
+    if references:
+        out[REFERENCES_PARAM] = references
+    return out
+
+
+def referenced_task_dir(reference: Mapping[str, Any]) -> str:
+    """Directory of a referenced run (``OUTPUT_PATH/models/<family>/results/<task_id>``)."""
+    from mars_rec.utils import files
+
+    return os.path.join(files.OUTPUT_PATH, "models", reference["task_family"], "results", reference["task_id"])
+
+
+def resolve_run_placeholders(value: Any, references: Optional[Mapping[str, Any]]) -> Any:
+    """``value`` with every ``"run-ref://<key>"`` replaced by the referenced run's directory.
+
+    Applied to ``recommender_extra_params`` wherever a model is built (training,
+    inference, export, visualization), so the directory follows ``OUTPUT_PATH``
+    while the task id does not depend on it.
+
+    :raises KeyError: for a placeholder whose key is not in ``references``.
+    """
+    if isinstance(value, Mapping):
+        return {k: resolve_run_placeholders(v, references) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [resolve_run_placeholders(v, references) for v in value]
+    if isinstance(value, str):
+        match = _PLACEHOLDER.match(value)
+        if match:
+            key = match.group(1)
+            if not references or key not in references:
+                raise KeyError(f"run reference {key!r} is not in run_references")
+            return referenced_task_dir(references[key])
+    return value
+
+
+def reference_tree(references: Optional[Mapping[str, Any]], indent: str = "") -> List[str]:
+    """``["<key>: <task_id>", "  <nested key>: <task_id>", ...]``: the dependency tree of a run."""
+    lines: List[str] = []
+    for key, ref in (references or {}).items():
+        lines.append(f"{indent}{key}: {ref['task_id']}")
+        nested = ref.get("params", {}).get(REFERENCES_PARAM)
+        if nested:
+            lines.extend(reference_tree(json.loads(nested) if isinstance(nested, str) else nested, indent + "  "))
+    return lines
 
 
 def to_luigi_config(
