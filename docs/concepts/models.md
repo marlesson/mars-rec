@@ -63,7 +63,8 @@ The expected output depends on the loss function:
 |---|---|---|
 | `bce`, `implicit_feedback_bce` | `[batch_size]` | Probabilities: apply `sigmoid` in the model |
 | `bce_logits`, `bce_logits_smooth`, `focal_loss` | `[batch_size]` | Raw logits (metrics receive `sigmoid(score)`) |
-| `mse`, `dummy` | `[batch_size]` | One score per row |
+| `mse` | `[batch_size]` | One score per row |
+| `dummy` | `[batch_size]` scores in `eval()` mode | The model computes its own loss: see [Self-loss models](#self-loss-models) |
 | `bpr`, `ranknet`, `lambdarank` | `[batch_size]` | Raw logits. Pairwise / listwise ranking on per-row scores |
 | `ce`, `nll` | `[batch_size, n_items]` | Scores over the item vocabulary (next-item models) |
 | `infonce`, `cosine_similarity`, `hardneg_infonce` | embeddings | Use with `EmbeddingRecommenderLightningModule` |
@@ -99,6 +100,44 @@ item-dependent signal must come from the item index. Projects that rewrite item 
 fall back to the expanded rows. `examples/synthetic/model.py` is the reference implementation. See
 [How candidates are scored](evaluation.md#how-candidates-are-scored) for the dispatch rules.
 
+## Self-loss models
+
+Some objectives need more than the per-row score and the target: pairwise BPR against the model's own
+sampled negatives, sampled softmax, adversarial or regularisation terms. Implement them in a
+`compute_loss(inputs, targets)` method and train with `loss_function="dummy"`:
+
+```python
+class MyBPR(RecommenderModule):
+    def forward(self, user_ids, item_ids):            # scores, in every mode
+        return (self.user_emb(user_ids) * self.item_emb(item_ids)).sum(-1)
+
+    def compute_loss(self, inputs, targets):           # scalar or one value per row
+        user_ids, item_ids = inputs
+        neg = torch.randint(3, self._n_items, item_ids.shape, device=item_ids.device)
+        per_row = -F.logsigmoid(self(user_ids, item_ids) - self(user_ids, neg))
+        weight = (targets > 0).float()                 # positives only
+        return (per_row * weight).sum() / weight.sum().clamp(min=1)
+```
+
+`inputs` is the tuple of input tensors in `forward()` order and `targets` the label tensor. A per-row
+result is averaged. When the method exists it is the loss for both training and validation, so
+`val_loss` measures the same objective on the validation split and can select epochs. If
+`loss_function` is not `dummy`, the configured loss is not used and a warning says so. `forward()`
+still returns scores. It is what the metrics, ranking evaluation and inference use.
+
+Validation calls `compute_loss` under `no_grad`, with the `random`, numpy and torch generators seeded
+from the run's `seed` and the batch index and restored afterwards. Sampled negatives are therefore the
+same every epoch, so `val_loss` is comparable across epochs, and validation does not change the
+training draws.
+
+!!! warning "`dummy` without `compute_loss`"
+    The older pattern returns the loss from `forward()` in training mode and scores in `eval()` mode.
+    It has no validation loss: Lightning validates in `eval()` mode, so the "loss" would be the mean
+    score. `val_loss` is therefore not logged for such models, and training refuses to start when
+    `monitor_metric` (or a `reduce_on_plateau` scheduler's `monitor`) is `val_loss`, the default. Add
+    `compute_loss`, select epochs by validation ranking (`monitor_metric="val_ndcg@10"`,
+    `monitor_mode="max"`), or monitor the training `loss`.
+
 ## Contract check before training
 
 Before the first epoch, training runs
@@ -111,8 +150,10 @@ raises [`ModelContractError`][mars_rec.model.contract.ModelContractError] when:
 - The output shape does not fit the loss: exactly `[batch_size]` for `bce`, `bce_logits`,
   `bce_logits_smooth`, `mse` and `implicit_feedback_bce`, and `[batch_size, C]` for `ce` and `nll`, with
   `C` above every target index.
-- The training step (loss, auxiliary loss, metrics) fails, or the loss is not a scalar.
+- The training step (loss, auxiliary loss, metrics) fails, or the loss is not a scalar. A model with
+  `compute_loss` also runs a validation step.
 - The model implements `encode_query` / `score_matrix` and their scores differ from `forward()`.
+- `loss_function="dummy"`, the model has no `compute_loss`, and epochs are selected by `val_loss`.
 
 Other losses (ranking, embedding, custom) are checked through the training step only. The check runs
 in `eval()` mode without gradients and restores every random generator, so training gives exactly the

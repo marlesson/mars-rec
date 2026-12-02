@@ -15,15 +15,19 @@ configured ``loss_function`` (see ``_EMBEDDING_LOSSES`` in
 :mod:`mars_rec.simulation.training`).
 """
 
+import contextlib
 import logging
-from typing import Optional
+import random
+from typing import Iterator, Optional
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import pytorch_lightning as pl
 from torch.optim.optimizer import Optimizer
 
+from mars_rec.model.contract import preserved_random_state
 from mars_rec.torch.metrics import METRIC_REGISTRY
 
 logger = logging.getLogger(__name__)
@@ -39,8 +43,25 @@ _LOGIT_LOSSES = {
 }
 
 
+def has_own_loss(module: nn.Module) -> bool:
+    """Whether ``module`` computes its own loss through the ``compute_loss(inputs, targets)`` hook."""
+    return callable(getattr(module, "compute_loss", None))
+
+
 class RecommenderLightningModule(pl.LightningModule):
-    """Wraps a RecommenderModule (nn.Module) for use with PyTorch Lightning."""
+    """Wraps a RecommenderModule (nn.Module) for use with PyTorch Lightning.
+
+    Self-loss models: when the wrapped module defines
+    ``compute_loss(inputs, targets)`` (see
+    :class:`~mars_rec.model.abstract.RecommenderModule`), that method is the
+    loss for both training and validation and the configured ``loss_fn`` is
+    not used. Validation calls it with the random generators seeded from
+    ``val_seed`` and the batch index, and restored afterwards, so draws such
+    as sampled negatives are the same every epoch (``val_loss`` is comparable
+    across epochs) and training is unchanged by validation. Without the hook,
+    ``loss_name="dummy"`` has no validation objective (``forward()`` returns
+    scores in ``eval()`` mode), so ``val_loss`` is not logged.
+    """
 
     def __init__(
         self,
@@ -50,6 +71,7 @@ class RecommenderLightningModule(pl.LightningModule):
         metric_names: list,
         loss_name: str = "",
         lr_scheduler_config: Optional[dict] = None,
+        val_seed: int = 0,
     ):
         super().__init__()
         self.module = module
@@ -62,6 +84,44 @@ class RecommenderLightningModule(pl.LightningModule):
         # Lightning-ready scheduler dict (``{"scheduler": ..., "monitor": ...,
         # "interval": ...}``) or ``None`` for legacy "no scheduler".
         self._lr_scheduler_config = lr_scheduler_config
+        self._own_loss = has_own_loss(module)
+        # ``dummy`` passes forward()'s output through as the loss; in eval() mode that is a score.
+        self._log_val_loss = self._own_loss or loss_name != "dummy"
+        self._val_seed = int(val_seed)
+        self._batch_idx = 0
+        if self._own_loss and loss_name and loss_name != "dummy":
+            logger.warning(
+                "%s defines compute_loss(): it is the training loss; loss_function=%r is not used",
+                type(module).__name__,
+                loss_name,
+            )
+
+    @contextlib.contextmanager
+    def _seeded_validation(self, batch_idx: int) -> Iterator[None]:
+        """Random generators seeded per validation batch, and restored afterwards."""
+        cuda = [self.device.index or 0] if self.device.type == "cuda" else []
+        with preserved_random_state(), torch.random.fork_rng(devices=cuda):
+            seed = (self._val_seed * 1_000_003 + batch_idx) % (2**32)
+            random.seed(seed)
+            np.random.seed(seed)
+            torch.manual_seed(seed)
+            yield
+
+    def _own_loss_step(self, inputs, target, stage: str, batch_idx: int):
+        args = tuple(inputs) if isinstance(inputs, (list, tuple)) else (inputs,)
+        if stage == "val":
+            with self._seeded_validation(batch_idx):
+                loss = self.module.compute_loss(args, target)
+        else:
+            loss = self.module.compute_loss(args, target)
+        if not torch.is_tensor(loss):
+            raise TypeError(f"{type(self.module).__name__}.compute_loss() returned {type(loss).__name__}, not a tensor")
+        loss = loss.mean() if loss.dim() > 0 else loss
+        preds = None
+        if self.metric_names:
+            with torch.no_grad():
+                preds = self.module(*args)
+        return loss, preds
 
     def forward(self, *args, **kwargs):
         """Delegate to the wrapped :class:`RecommenderModule`."""
@@ -70,17 +130,19 @@ class RecommenderLightningModule(pl.LightningModule):
     def _shared_step(self, batch, stage: str):
         inputs, targets = batch
 
-        if isinstance(inputs, (list, tuple)):
-            preds = self.module(*inputs)
-        else:
-            preds = self.module(inputs)
-
         if isinstance(targets, (list, tuple)):
             loss_target = targets[0]
         else:
             loss_target = targets
 
-        loss = self.loss_fn(preds, loss_target)
+        if self._own_loss:
+            loss, preds = self._own_loss_step(inputs, loss_target, stage, self._batch_idx)
+        else:
+            if isinstance(inputs, (list, tuple)):
+                preds = self.module(*inputs)
+            else:
+                preds = self.module(inputs)
+            loss = self.loss_fn(preds, loss_target)
 
         # ---- Optional auxiliary loss hook (e.g. InfoNCE alignment) ----
         # The wrapped module can opt-in by exposing both:
@@ -106,10 +168,13 @@ class RecommenderLightningModule(pl.LightningModule):
                 )
 
         # Log loss
-        loss_key = "val_loss" if stage == "val" else "loss"
-        self.log(loss_key, loss, prog_bar=True, on_step=False, on_epoch=True)
+        if stage != "val" or self._log_val_loss:
+            loss_key = "val_loss" if stage == "val" else "loss"
+            self.log(loss_key, loss, prog_bar=True, on_step=False, on_epoch=True)
 
         # Compute and log custom metrics
+        if preds is None:
+            return loss
         with torch.no_grad():
             metric_preds = preds.detach()
             if self._sigmoid_for_metrics:
@@ -139,6 +204,7 @@ class RecommenderLightningModule(pl.LightningModule):
             else:
                 target_shape = getattr(targets, "shape", "?")
             logger.info("First training batch: input_shapes=%s target_shape=%s", shapes, target_shape)
+        self._batch_idx = batch_idx
         return self._shared_step(batch, "train")
 
     def on_train_epoch_end(self):
@@ -151,6 +217,7 @@ class RecommenderLightningModule(pl.LightningModule):
 
     def validation_step(self, batch, batch_idx):
         """Lightning hook — forwards to :meth:`_shared_step` with ``stage="val"``."""
+        self._batch_idx = batch_idx  # seeds the validation draws of compute_loss()
         return self._shared_step(batch, "val")
 
     def configure_optimizers(self):

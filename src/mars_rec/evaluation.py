@@ -78,7 +78,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -480,6 +480,283 @@ def paired_bootstrap_ci(
 
 
 # ---------------------------------------------------------------------------
+# Item-group exposure fairness
+# ---------------------------------------------------------------------------
+
+# Smoothing of empty shares inside logarithms (KL, NDKL, skew): log(0) would be -inf.
+GROUP_EPS = 1e-6
+GROUP_TARGETS = ("uniform", "catalog")
+GROUP_METRIC_PREFIXES = (
+    "group_share_",
+    "exposure_",
+    "min_share_ratio@",
+    "ndkl@",
+    "min_skew@",
+    "max_skew@",
+    "rsp@",
+    "reo@",
+    "recall_g",
+    "recall_min@",
+)
+
+
+def is_group_metric(name: str) -> bool:
+    """Whether ``name`` is one of :func:`compute_group_exposure_metrics`' metrics."""
+    return name.startswith(GROUP_METRIC_PREFIXES)
+
+
+POSITION_WEIGHTS = ("uniform", "dcg")
+
+
+@dataclass
+class ItemGroups:
+    """Item → group assignment and the target exposure distribution over the groups.
+
+    :ivar membership: ``[n_items, G]`` 0/1 matrix indexed by item index. One 1 per row for a
+        single-label assignment, several for multi-label (an item counts for each of its
+        groups), none for an item without a group.
+    :ivar labels: Name of each group (used in the metric names ``group_share_<label>@k``).
+    :ivar target: ``[G]`` target share of each group, summing to 1.
+    :ivar position_weight: Exposure of rank ``r``: ``"uniform"`` (1 inside the top-k) or
+        ``"dcg"`` (``1 / log2(r + 1)``). Used by the share metrics (not by RSP / REO /
+        per-group recall, which count recommendations).
+    """
+
+    membership: np.ndarray
+    labels: List[str]
+    target: np.ndarray
+    position_weight: str = "uniform"
+
+    @classmethod
+    def from_assignment(
+        cls,
+        group: Optional[np.ndarray] = None,
+        membership: Optional[np.ndarray] = None,
+        labels: Optional[Sequence[Any]] = None,
+        target: Any = "uniform",
+        catalog: Optional[np.ndarray] = None,
+        position_weight: str = "uniform",
+    ) -> "ItemGroups":
+        """Build from ``group[item_idx] -> int`` (``-1`` = no group) or a ``[n_items, G]`` membership.
+
+        :param group: Single-label assignment (integers ``0..G-1``, ``-1`` for none).
+        :param membership: Multi-label 0/1 matrix (instead of ``group``).
+        :param labels: Group names; defaults to ``"0".."G-1"``.
+        :param target: ``"uniform"``, ``"catalog"`` (each group's share of the catalogue
+            memberships) or explicit weights (sequence of length ``G``, or ``{label: weight}``),
+            normalised to sum to 1.
+        :param catalog: Item indices of the catalogue, for ``target="catalog"`` (default: every row).
+        :param position_weight: ``"uniform"`` or ``"dcg"``.
+        """
+        if (group is None) == (membership is None):
+            raise ValueError("give exactly one of group and membership")
+        if membership is None:
+            group = np.asarray(group, dtype=np.int64)
+            n_groups = int(group.max()) + 1 if len(group) and group.max() >= 0 else 0
+            membership = np.zeros((len(group), n_groups), dtype=np.float64)
+            assigned = group >= 0
+            membership[np.flatnonzero(assigned), group[assigned]] = 1.0
+        membership = (np.asarray(membership, dtype=np.float64) > 0).astype(np.float64)
+        n_groups = membership.shape[1]
+        if n_groups == 0:
+            raise ValueError("the item group assignment has no group")
+        labels = [str(v) for v in (labels if labels is not None else range(n_groups))]
+        if len(labels) != n_groups:
+            raise ValueError(f"{len(labels)} labels for {n_groups} groups")
+        if position_weight not in POSITION_WEIGHTS:
+            raise ValueError(f"position_weight must be one of {POSITION_WEIGHTS}, got {position_weight!r}")
+        return cls(membership, labels, resolve_group_target(target, membership, labels, catalog), position_weight)
+
+
+def resolve_group_target(
+    target: Any, membership: np.ndarray, labels: Sequence[str], catalog: Optional[np.ndarray] = None
+) -> np.ndarray:
+    """Target share of each group (see :meth:`ItemGroups.from_assignment`), summing to 1."""
+    n_groups = membership.shape[1]
+    if isinstance(target, str) and target == "uniform":
+        weights = np.ones(n_groups)
+    elif isinstance(target, str) and target == "catalog":
+        rows = membership if catalog is None else membership[np.asarray(catalog, dtype=np.int64)]
+        weights = rows.sum(axis=0)
+    elif isinstance(target, Mapping):
+        unknown = set(map(str, target)) - set(labels)
+        if unknown:
+            raise ValueError(f"target weights for unknown group(s) {sorted(unknown)}; groups: {list(labels)}")
+        by_label = {str(k): float(v) for k, v in target.items()}
+        weights = np.array([by_label.get(label, 0.0) for label in labels])
+    elif isinstance(target, str):
+        raise ValueError(f"target must be one of {GROUP_TARGETS} or explicit weights, got {target!r}")
+    else:
+        weights = np.asarray(target, dtype=np.float64)
+        if weights.shape != (n_groups,):
+            raise ValueError(f"target has {weights.size} weights for {n_groups} groups")
+    if (weights < 0).any() or weights.sum() <= 0:
+        raise ValueError("target weights must be non-negative and not all zero")
+    return weights / weights.sum()
+
+
+def _kl(p: np.ndarray, q: np.ndarray, axis: int = -1) -> np.ndarray:
+    """KL(p ‖ q) in nats, with ``0 log 0 = 0`` and empty ``q`` smoothed by :data:`GROUP_EPS`."""
+    ratio = np.where(p > 0, p / np.maximum(q, GROUP_EPS), 1.0)
+    return np.sum(np.where(p > 0, p * np.log(ratio), 0.0), axis=axis)
+
+
+def _std_over_mean(values: np.ndarray) -> float:
+    values = values[np.isfinite(values)]
+    if len(values) < 2 or values.mean() <= 0:
+        return float("nan")
+    return float(values.std() / values.mean())
+
+
+def group_candidate_counts(candidates: Sequence[np.ndarray], membership: np.ndarray) -> np.ndarray:
+    """``[n_queries, G]`` candidate items per group of each query (arrays reused across queries are counted once)."""
+    out = np.zeros((len(candidates), membership.shape[1]))
+    cache: Dict[int, np.ndarray] = {}
+    for q, cand in enumerate(candidates):
+        key = id(cand)
+        if key not in cache:
+            cand = np.asarray(cand, dtype=np.int64)
+            cache[key] = membership[cand[(cand >= 0) & (cand < len(membership))]].sum(axis=0)
+        out[q] = cache[key]
+    return out
+
+
+def compute_group_exposure_metrics(
+    ranked: Sequence[np.ndarray],
+    relevant: Sequence[np.ndarray],
+    groups: ItemGroups,
+    ks: Iterable[int] = DEFAULT_KS,
+    candidates: Optional[Sequence[np.ndarray]] = None,
+    candidate_counts: Optional[np.ndarray] = None,
+    users: Optional[np.ndarray] = None,
+) -> Dict[str, float]:
+    """Item-group exposure fairness of top-k lists (see ``docs/concepts/evaluation.md``).
+
+    With ``x`` the groups' share of the exposure pooled over every list
+    (position-weighted by ``groups.position_weight``) and ``w`` the target:
+
+    - ``group_share_<g>@k`` — ``x_g``.
+    - ``exposure_tv@k`` — total variation ``½‖x − w‖₁``.
+    - ``exposure_kl@k`` — ``KL(w ‖ x)`` (nats; empty shares smoothed by :data:`GROUP_EPS`).
+    - ``exposure_js@k`` — Jensen–Shannon divergence of ``x`` and ``w`` (base 2, in ``[0, 1]``).
+    - ``min_share_ratio@k`` — ``min_g x_g / w_g`` over groups with ``w_g > 0`` (1 = every group
+      gets at least its target).
+
+    Per list, averaged like the accuracy metrics (per user first when ``users`` is given),
+    following Geyik et al. (KDD 2019), with ``p`` the list's group shares:
+
+    - ``ndkl@k`` — ``Σ_i KL(p_{top-i} ‖ w) / log2(i + 1)`` over ``i = 1..k``, divided by ``Σ_i 1 / log2(i + 1)``.
+    - ``min_skew@k`` / ``max_skew@k`` — ``min_g`` / ``max_g`` of ``log(p_g / w_g)`` (``p_g`` smoothed by
+      :data:`GROUP_EPS`), over groups with ``w_g > 0``.
+
+    Recommendation rates per group (Zhu et al., SIGIR 2020), counting every
+    (list, item, group) membership:
+
+    - ``rsp@k`` — ranking statistical parity: std / mean over groups of
+      ``P(rec@k | g)`` = recommended items of g / candidate items of g. Needs ``candidates``
+      or ``candidate_counts``.
+    - ``reo@k`` — ranking equal opportunity: std / mean over groups of
+      ``P(rec@k | g, relevant)`` = relevant items of g in the top-k / relevant items of g.
+    - ``recall_g<g>@k`` — that per-group recall; ``recall_min@k`` its minimum.
+
+    Groups without candidates (RSP) or without relevant items (REO, recall) are left out of
+    the std / mean; their ``recall_g`` is ``nan``. A metric with nothing to average is ``nan``.
+
+    :param ranked: Recommended item indices per list, best first.
+    :param relevant: Relevant item indices per list.
+    :param groups: Item groups and target.
+    :param ks: Cutoffs.
+    :param candidates: Candidate item indices per list (for RSP).
+    :param candidate_counts: ``[n_lists, G]`` candidates per group, instead of ``candidates``.
+    :param users: User per list: per-list metrics are averaged per user first.
+    """
+    if len(ranked) != len(relevant):
+        raise ValueError(f"ranked ({len(ranked)}) and relevant ({len(relevant)}) must have the same length")
+    if len(ranked) == 0:
+        return {}
+    ks = sorted(set(int(k) for k in ks))
+    max_k = ks[-1]
+    member = groups.membership
+    n_items, n_groups = member.shape
+    target = groups.target
+    users = None if users is None else np.asarray(users)
+    if candidate_counts is None and candidates is not None:
+        candidate_counts = group_candidate_counts(candidates, member)
+
+    n_lists = len(ranked)
+    top = np.full((n_lists, max_k), -1, dtype=np.int64)
+    hits = np.zeros((n_lists, max_k))
+    relevant_counts = np.zeros((n_lists, n_groups))
+    for q, (items, rel) in enumerate(zip(ranked, relevant)):
+        items = np.asarray(items, dtype=np.int64)[:max_k]
+        top[q, : len(items)] = items
+        hits[q, : len(items)] = np.isin(items, rel)
+        rel = np.asarray(rel, dtype=np.int64)
+        relevant_counts[q] = member[rel[(rel >= 0) & (rel < n_items)]].sum(axis=0)
+    valid = (top >= 0) & (top < n_items)
+    top_member = np.where(valid[..., None], member[np.where(valid, top, 0)], 0.0)  # [lists, k, G]
+
+    positions = np.arange(1, max_k + 1, dtype=np.float64)
+    discounts = 1.0 / np.log2(positions + 1)
+    rank_weight = discounts if groups.position_weight == "dcg" else np.ones(max_k)
+    cum_member = np.cumsum(top_member, axis=1)  # memberships in the top-i
+    has_target = target > 0
+    log_target = np.log(np.where(has_target, target, 1.0))
+
+    results: Dict[str, float] = {}
+    for k in ks:
+        exposure = (top_member[:, :k] * rank_weight[:k, None]).sum(axis=(0, 1))
+        total = exposure.sum()
+        x = exposure / total if total > 0 else np.full(n_groups, np.nan)
+        for label, share in zip(groups.labels, x):
+            results[f"group_share_{label}@{k}"] = float(share)
+        if total > 0:
+            m = 0.5 * (x + target)
+            results[f"exposure_tv@{k}"] = float(0.5 * np.abs(x - target).sum())
+            results[f"exposure_kl@{k}"] = float(_kl(target, x))
+            results[f"exposure_js@{k}"] = float(0.5 * (_kl(x, m) + _kl(target, m)) / np.log(2))
+            results[f"min_share_ratio@{k}"] = float(np.min(x[has_target] / target[has_target]))
+        else:
+            for name in ("exposure_tv", "exposure_kl", "exposure_js", "min_share_ratio"):
+                results[f"{name}@{k}"] = float("nan")
+
+        # Per list: NDKL over the prefixes, skew of the top-k.
+        prefix = cum_member[:, :k]  # [lists, k, G]
+        prefix_total = prefix.sum(axis=2, keepdims=True)
+        dist = np.divide(prefix, prefix_total, out=np.zeros_like(prefix), where=prefix_total > 0)
+        kl_prefix = _kl(dist, np.broadcast_to(target, dist.shape))  # [lists, k]
+        defined = prefix_total[..., 0] > 0
+        z = np.where(defined, discounts[:k], 0.0)
+        ndkl = np.divide(
+            (kl_prefix * z).sum(axis=1), z.sum(axis=1), out=np.full(n_lists, np.nan), where=z.sum(axis=1) > 0
+        )
+        p = dist[:, -1, :]
+        skew = np.log(np.maximum(p[:, has_target], GROUP_EPS)) - log_target[has_target]
+        has_items = defined[:, -1]
+        for name, values in (("ndkl", ndkl), ("min_skew", skew.min(axis=1)), ("max_skew", skew.max(axis=1))):
+            values = np.where(has_items, values, np.nan)
+            keep = np.isfinite(values)
+            results[f"{name}@{k}"] = (
+                _user_mean(values[keep], None if users is None else users[keep]) if keep.any() else float("nan")
+            )
+
+        # Recommendation rates per group.
+        recommended = top_member[:, :k].sum(axis=(0, 1))
+        if candidate_counts is not None:
+            per_group = np.asarray(candidate_counts).sum(axis=0)
+            rate = np.divide(recommended, per_group, out=np.full(n_groups, np.nan), where=per_group > 0)
+            results[f"rsp@{k}"] = _std_over_mean(rate)
+        rel_total = relevant_counts.sum(axis=0)
+        rel_hits = (top_member[:, :k] * hits[:, :k, None]).sum(axis=(0, 1))
+        recall = np.divide(rel_hits, rel_total, out=np.full(n_groups, np.nan), where=rel_total > 0)
+        for label, value in zip(groups.labels, recall):
+            results[f"recall_g{label}@{k}"] = float(value)
+        results[f"recall_min@{k}"] = float(np.nanmin(recall)) if np.isfinite(recall).any() else float("nan")
+        results[f"reo@{k}"] = _std_over_mean(recall)
+    return results
+
+
+# ---------------------------------------------------------------------------
 # End-to-end
 # ---------------------------------------------------------------------------
 
@@ -525,6 +802,7 @@ def evaluate_rankings(
     seed: int = 0,
     n_bootstrap: int = 0,
     score_sample_size: int = 200_000,
+    groups: Optional[ItemGroups] = None,
 ) -> RankingResult:
     """Rank every query's candidates and compute model + baseline metrics.
 
@@ -541,6 +819,8 @@ def evaluate_rankings(
         each with its own generator, so they never change the ranking).
     :param n_bootstrap: Bootstrap resamples for the confidence intervals; ``0`` skips them.
     :param score_sample_size: Cap on :attr:`RankingResult.other_scores`.
+    :param groups: Item groups: adds :func:`compute_group_exposure_metrics` to the model's and
+        the baseline's metrics (candidates per group counted after removing seen items).
     """
     if not (len(queries) == len(scores) == len(candidates)):
         raise ValueError("queries, scores and candidates must be aligned")
@@ -564,9 +844,13 @@ def evaluate_rankings(
     other_scores: List[np.ndarray] = []
     score_rng = np.random.default_rng(seed + 2)
     per_query_cap = max(1, -(-score_sample_size // max(len(queries), 1)))
+    member = groups.membership if groups is not None else None
+    candidate_counts: List[np.ndarray] = []
+    pool_counts: Dict[int, np.ndarray] = {}
 
     for q in range(len(queries)):
-        cand = np.asarray(candidates[q], dtype=np.int64)
+        pool = candidates[q]
+        cand = np.asarray(pool, dtype=np.int64)
         score = scores[q]
         score = score.detach().cpu().numpy() if hasattr(score, "detach") else np.asarray(score)
         user_seen = seen.get(int(queries.users[q]))
@@ -582,6 +866,16 @@ def evaluate_rankings(
             continue
 
         items, item_scores = rank_candidates(score, cand, max_k, rng)
+        if member is not None:
+            # Pools shared by many queries (the catalogue) are counted once; seen items are subtracted.
+            if id(pool) not in pool_counts:
+                pool_counts[id(pool)] = group_candidate_counts([np.asarray(pool, dtype=np.int64)], member)[0]
+            counts = pool_counts[id(pool)].copy()
+            if user_seen is not None and len(user_seen):
+                original = np.asarray(pool, dtype=np.int64)
+                removed = original[np.isin(original, user_seen)]
+                counts -= member[removed[(removed >= 0) & (removed < len(member))]].sum(axis=0)
+            candidate_counts.append(counts)
         is_relevant = np.isin(cand, rel)
         relevant_scores.append(np.asarray(score[is_relevant], dtype=np.float64))
         others = np.asarray(score[~is_relevant], dtype=np.float64)
@@ -613,6 +907,11 @@ def evaluate_rankings(
         if popularity is not None
         else {}
     )
+    if groups is not None and keep:
+        group_kwargs = dict(groups=groups, ks=ks, candidate_counts=np.vstack(candidate_counts), users=evaluated.users)
+        metrics.update(compute_group_exposure_metrics(top_items, relevant, **group_kwargs))
+        if baseline:
+            baseline.update(compute_group_exposure_metrics(baseline_items, relevant, **group_kwargs))
     intervals = (
         paired_bootstrap_ci(model_per_user, baseline_per_user or None, n_resamples=n_bootstrap, seed=seed)
         if n_bootstrap > 0
