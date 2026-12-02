@@ -103,9 +103,12 @@ mars-rec run supervised ... --ranking-metrics --ranking-item-group-column genre 
 mars-rec results --metric exposure_tv@10 --metric reo@10
 ```
 
-**Groups and target.** Each item's group is its value in the column. A list value (or a string
-holding a Python list, as a CSV stores it) puts the item in several groups, and it then counts for
-each of them. Items without a value belong to no group and are left out of the shares. The target
+**Groups and target.** Each item's group is its value in the column. The value is read from the
+train, validation and test CSVs and then the project's metadata CSV, and the first non-empty value of
+an item wins. A list value (or a string holding a Python list, as a CSV stores it) puts the item in
+several groups, and it then counts for each of them. Items without a value belong to no group and are
+left out of the shares. The group-aware rerankers read and parse the column the same way
+([`ItemGroups.from_values`][mars_rec.evaluation.ItemGroups.from_values]). The target
 `w` is set by `ranking_group_target`:
 
 - `uniform`: equal shares.

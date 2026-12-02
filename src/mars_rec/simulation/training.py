@@ -266,6 +266,17 @@ VAL_DATA = "val_data"
 TEST_DATA = "test_data"
 
 
+def _parse_list_string(value: Any) -> Any:
+    """``"[0.1, 0.2]"`` / ``"['a', 'b']"`` → a Python list; any other value unchanged."""
+    if isinstance(value, str) and value.lstrip().startswith("[") and value.rstrip().endswith("]"):
+        try:
+            parsed = ast.literal_eval(value)
+        except (ValueError, SyntaxError):
+            return value
+        return list(parsed) if isinstance(parsed, (list, tuple)) else parsed
+    return value
+
+
 class _BaseModelTraining(luigi.Task, metaclass=abc.ABCMeta):
     """Internal base: data preparation, index mapping, Dataset plumbing.
 
@@ -2363,48 +2374,18 @@ class SupervisedModelTraining(TorchModelTraining):
     def _ranking_item_groups(self) -> Optional[ItemGroups]:
         """Item groups for the exposure metrics, from ``ranking_item_group_column`` (``None`` when unset).
 
-        Each item's group is the first non-empty value of the column next to it in the
-        train / validation / test splits. A list value (or a string holding a Python list)
-        puts the item in several groups. Labels are the raw values, sorted.
+        The values come from :meth:`_read_item_values` (split CSVs, then the metadata CSV,
+        first non-empty value per item) and are parsed by
+        :meth:`mars_rec.evaluation.ItemGroups.from_values`, the same reader and parser the
+        group-aware rerankers use. A list value (or a string holding a Python list) puts the
+        item in several groups. Labels are the raw values, sorted.
         """
         column = self.ranking_item_group_column
         if not column:
             return None
         if hasattr(self, "_cached_item_groups"):
             return self._cached_item_groups
-        item_col = self.project_config.item_column.name
-        frames = []
-        for path in (self.train_data_frame_path, self.val_data_frame_path, self.test_data_frame_path):
-            if not os.path.exists(path):
-                continue
-            header = pd.read_csv(path, nrows=0).columns
-            if column not in header:
-                raise ValueError(
-                    f"ranking_item_group_column={column!r} is not a column of {path}; columns: {list(header)}"
-                )
-            frames.append(pd.read_csv(path, usecols=list(dict.fromkeys([item_col, column]))))
-        pairs = pd.concat(frames, ignore_index=True).dropna(subset=[column]).drop_duplicates(subset=[item_col])
-
-        def as_labels(value: Any) -> List[str]:
-            if isinstance(value, str) and value.startswith("[") and value.endswith("]"):
-                try:
-                    value = ast.literal_eval(value)
-                except (ValueError, SyntaxError):
-                    pass
-            if isinstance(value, (list, tuple, np.ndarray)):
-                return [str(v) for v in value]
-            return [str(value)]
-
-        item_map = self.index_mapping[item_col]
-        items = pairs[item_col]
-        item_idx = (items if items.dtype == object else items.astype(str)).map(item_map).fillna(0).astype(np.int64)
-        labels_per_item = [as_labels(v) for v in pairs[column]]
-        labels = sorted({label for item_labels in labels_per_item for label in item_labels})
-        position = {label: g for g, label in enumerate(labels)}
-        membership = np.zeros((max(item_map.values()) + 1, len(labels)))
-        for idx, item_labels in zip(item_idx, labels_per_item):
-            if idx > 0:
-                membership[idx, [position[label] for label in item_labels]] = 1.0
+        values = self._read_item_values([column], purpose=f"ranking_item_group_column={column!r}")[column]
 
         target: Any = self.ranking_group_target
         if target not in GROUP_TARGETS:
@@ -2414,18 +2395,18 @@ class SupervisedModelTraining(TorchModelTraining):
                 raise ValueError(
                     f"ranking_group_target must be one of {GROUP_TARGETS} or JSON weights, got {target!r}"
                 ) from e
-        self._cached_item_groups = ItemGroups.from_assignment(
-            membership=membership,
-            labels=labels,
+        groups = ItemGroups.from_values(
+            values,
             target=target,
             catalog=self._full_catalog_idx(),
             position_weight=self.ranking_group_position_weight,
         )
+        self._cached_item_groups = groups
         logger.info(
             "Item groups (%s): %d groups, %d of %d catalogue items assigned, target %s",
             column,
-            len(labels),
-            int((membership[self._full_catalog_idx()].sum(axis=1) > 0).sum()),
+            len(groups.labels),
+            int((groups.membership[self._full_catalog_idx()].sum(axis=1) > 0).sum()),
             len(self._full_catalog_idx()),
             np.round(self._cached_item_groups.target, 4).tolist(),
         )
@@ -2606,16 +2587,19 @@ class SupervisedModelTraining(TorchModelTraining):
             values = values.astype("int64").where(values.notna())
         return [None if pd.isna(v) else float(v) for v in values]
 
-    def _item_attributes(self, columns: List[str]) -> Dict[str, np.ndarray]:
-        """``{column: values}`` with ``values[item_idx]`` the item's value, read from the split CSVs.
+    def _read_item_values(self, columns: List[str], purpose: str = "the reranker") -> Dict[str, np.ndarray]:
+        """``{column: values}`` with ``values[item_idx]`` the item's raw value of ``column``.
 
-        The train / validation / test CSVs (and the metadata CSV, when the project
-        has one) are read for the item column plus ``columns``; the last non-null
-        value of an item wins. Items without a value get ``None``. String values
-        that hold a list (``"[0.1, 0.2]"``) are parsed.
+        The single reader of item columns, shared by the exposure metrics
+        (:meth:`_ranking_item_groups`) and the rerankers (:meth:`_item_attributes`).
+        The train / validation / test CSVs and then the metadata CSV (when the project
+        has one) are read for the item column plus ``columns``; the **first** non-null
+        value of an item wins. Strings holding a list (``"[0.1, 0.2]"``,
+        ``"['SciFi', 'Horror']"``) are parsed to Python lists. Items without a value get
+        ``None``.
+
+        :raises ValueError: when a column is in none of the files.
         """
-        import ast
-
         item_col = self.project_config.item_column.name
         item_map = self.index_mapping[item_col]
         n_items = int(max(item_map.values(), default=2)) + 1
@@ -2628,7 +2612,7 @@ class SupervisedModelTraining(TorchModelTraining):
             if not path or not os.path.exists(path):
                 continue
             header = list(pd.read_csv(path, nrows=0).columns)
-            present = [c for c in columns if c in header]
+            present = [c for c in columns if c in header and c != item_col]
             if item_col not in header or not present:
                 continue
             df = pd.read_csv(path, usecols=[item_col] + present)
@@ -2637,19 +2621,36 @@ class SupervisedModelTraining(TorchModelTraining):
             for c in present:
                 found[c] = True
                 col = df[c]
-                ok = col.notna().to_numpy() & (idx >= 3)
-                parsed = [
-                    ast.literal_eval(v) if isinstance(v, str) and v.lstrip().startswith("[") else v for v in col[ok]
-                ]
                 target = values[c]
-                for i, v in zip(idx[ok], parsed):
-                    target[i] = np.asarray(v, dtype=np.float64) if isinstance(v, (list, tuple)) else v
+                ok = col.notna().to_numpy() & (idx >= 3)
+                for i, v in zip(idx[ok], col[ok]):
+                    if target[i] is None:  # first non-null value wins
+                        target[i] = _parse_list_string(v)
         missing = [c for c, ok in found.items() if not ok]
         if missing:
             raise ValueError(
-                f"The reranker needs item column(s) {missing}, which none of the split CSVs "
-                f"({', '.join(os.path.basename(p) for p in paths if p)}) has next to {item_col!r}"
+                f"{purpose}: {missing} is not a column of the data: none of the split CSVs "
+                f"({', '.join(os.path.basename(p) for p in paths if p)}) has it next to {item_col!r}"
             )
+        return values
+
+    def _item_attributes(self, columns: List[str]) -> Dict[str, np.ndarray]:
+        """``{column: values}`` for the rerankers (:meth:`_read_item_values`).
+
+        Numeric lists (embeddings, for :class:`~mars_rec.reranking.MMRReranker`) become
+        float arrays; other lists (multi-label groups such as ``['SciFi', 'Horror']``)
+        stay Python lists.
+        """
+        values = self._read_item_values(columns)
+        for column in columns:
+            target = values[column]
+            for i, v in enumerate(target):
+                if (
+                    isinstance(v, (list, tuple))
+                    and v
+                    and all(isinstance(x, (int, float, np.number)) and not isinstance(x, bool) for x in v)
+                ):
+                    target[i] = np.asarray(v, dtype=np.float64)
         return values
 
     def _rerank_context(self, reranker: Any) -> Any:
