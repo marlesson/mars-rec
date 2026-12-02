@@ -79,7 +79,7 @@ src/mars_rec/          # Framework source code (the only installable package)
   utils/
     files.py                # Output artifact path functions (OUTPUT_PATH env var supported)
     index_mapping.py        # Categorical → integer mapping for embeddings
-    logging.py              # Logger setup
+    logging.py              # Logger setup (root handler on stderr: stdout is only command output, e.g. `task-id --json`)
     reflection.py           # load_attr — dynamic module import by string
     utils.py                # General utilities (parallel literal_eval, reduce memory)
     download.py             # download_file — stdlib HTTP download (certifi CA bundle, atomic rename)

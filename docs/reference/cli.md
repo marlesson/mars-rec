@@ -10,6 +10,13 @@ generated from the Click definitions in `mars_rec/cli.py`.
     The flags override it. `mars-rec task-id` takes the same options and prints the run's task id
     without running it.
 
+!!! note "Logs go to stderr"
+    Log lines (`<time> : INFO : ...`) are written to **stderr**; stdout carries only a command's
+    output, so `mars-rec task-id --json | python -m json.tool` works. To keep a training log in a
+    file, redirect both streams: `mars-rec run supervised ... > train.log 2>&1`.
+    `mars_rec.utils.logging.setup_logging(stream=sys.stdout, force=True)` restores the old destination in
+    your own scripts.
+
 ::: mkdocs-click
     :module: mars_rec.cli
     :command: cli

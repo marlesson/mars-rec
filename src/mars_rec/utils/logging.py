@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
-from typing import Iterable, Optional
+from typing import Iterable, Optional, TextIO
 
 _DEFAULT_FORMAT = "%(asctime)s : %(levelname)s : %(message)s"
 _BANNER_WIDTH = 72
@@ -50,6 +50,7 @@ def setup_logging(
     silence: Iterable[str] = _NOISY_LOGGERS,
     silence_level: int = logging.WARNING,
     force: bool = False,
+    stream: Optional[TextIO] = None,
 ) -> None:
     """Install root logging config.
 
@@ -63,6 +64,8 @@ def setup_logging(
         silence_level: maximum level allowed for ``silence`` loggers.
         force: rebuild the root handler even if logging was already
             configured (useful for tests / re-entrant entry points).
+        stream: where log records go; default ``sys.stderr``, so a command's
+            stdout carries only its output (e.g. ``mars-rec task-id --json``).
     """
     global _configured
     if _configured and not force:
@@ -75,7 +78,7 @@ def setup_logging(
         for h in list(root.handlers):
             root.removeHandler(h)
 
-    logging.basicConfig(format=fmt, level=level, stream=sys.stdout, force=force)
+    logging.basicConfig(format=fmt, level=level, stream=stream or sys.stderr, force=force)
 
     for name in silence:
         logging.getLogger(name).setLevel(silence_level)
