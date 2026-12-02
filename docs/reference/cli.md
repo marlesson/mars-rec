@@ -7,7 +7,8 @@ generated from the Click definitions in `mars_rec/cli.py`.
     Apart from `--no-cache`, `--task-class` and `--config`, every flag of `mars-rec run supervised` is
     passed verbatim to the Luigi task. For the list, see [Training parameters](../guides/training-parameters.md).
     `--config run.toml` reads the parameters from a [run file](../guides/training-parameters.md#run-files).
-    The flags override it.
+    The flags override it. `mars-rec task-id` takes the same options and prints the run's task id
+    without running it.
 
 ::: mkdocs-click
     :module: mars_rec.cli
