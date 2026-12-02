@@ -102,6 +102,7 @@ from mars_rec.evaluation import (
     POSITION_WEIGHTS,
     InteractionHistory,
     ItemGroups,
+    group_metric_direction,
     is_group_metric,
     RankingResult,
     build_ranking_queries,
@@ -112,6 +113,7 @@ from mars_rec.evaluation import (
 )
 from mars_rec.filtering import AvailableItemsColumnProvider, CandidateProvider
 from mars_rec.meta_config import IOType, ProjectConfig
+from mars_rec.selection import CONSTRAINED_SCORE_KEY, parse_constraints, select_epoch
 from mars_rec.model.abstract import RecommenderModule, has_factorized_scoring
 from mars_rec.model.contract import check_validation_loss, preserved_random_state, validate_model_contract
 from mars_rec.torch.data import NoAutoCollationDataLoader, FasterBatchSampler
@@ -770,6 +772,19 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
                 f"monitor_metric={self.monitor_metric!r} is higher-is-better: set monitor_mode='max' "
                 f"(got {self.monitor_mode!r}, which would keep the worst epoch)"
             )
+        direction = group_metric_direction(metric) if metric else None
+        if direction and self.monitor_mode != direction:
+            better = "lower" if direction == "min" else "higher"
+            raise ValueError(
+                f"monitor_metric={self.monitor_metric!r} is {better}-is-better: set monitor_mode={direction!r} "
+                f"(got {self.monitor_mode!r}, which would keep the worst epoch)"
+            )
+        self.constraints = parse_constraints(self.monitor_constraint)
+        group_metrics = [m for m in [metric] + [self._val_ranking_name(c.metric) for c in self.constraints] if m]
+        if not self.ranking_item_group_column and any(is_group_metric(m) for m in group_metrics):
+            raise ValueError(
+                "monitor_metric / monitor_constraint name an item-group exposure metric: set ranking_item_group_column"
+            )
 
     @property
     def monitored_ranking_metric(self) -> Optional[str]:
@@ -778,11 +793,33 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         Monitoring one turns on the per-epoch ranking evaluation of the
         validation split (:meth:`_validation_ranking_metrics`).
         """
-        name = self.monitor_metric
+        return self._val_ranking_name(self.monitor_metric)
+
+    @staticmethod
+    def _val_ranking_name(name: str) -> Optional[str]:
+        """``val_<ranking or group exposure metric>`` → the metric name, else ``None``."""
         if not name.startswith("val_"):
             return None
         name = name[len("val_") :]
-        return name if name in ranking_metric_names(range(1, 101)) else None
+        return name if name in ranking_metric_names(range(1, 101)) or is_group_metric(name) else None
+
+    @property
+    def validation_ranking_enabled(self) -> bool:
+        """Whether the validation split is ranked every epoch (:class:`RankingValidationCallback`).
+
+        When a ranking / group exposure metric is monitored or constrained, and
+        whenever ``ranking_item_group_column`` is set (so the ``val_`` exposure
+        metrics are in ``history.csv``).
+        """
+        constrained = any(self._val_ranking_name(c.metric) for c in getattr(self, "constraints", []))
+        return bool(self.monitored_ranking_metric or constrained or self.ranking_item_group_column)
+
+    @property
+    def selection_monitor(self) -> Tuple[str, str]:
+        """``(metric, mode)`` the checkpoint and early stopping follow: the constrained score when constrained."""
+        if self.constraints:
+            return CONSTRAINED_SCORE_KEY, "min"
+        return self.monitor_metric, self.monitor_mode
 
     recommender_module_class: str = luigi.Parameter(
         description="Should be like mars_rec.model.base_model.LogisticRegression",
@@ -811,6 +848,10 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
     early_stopping_min_delta: float = luigi.FloatParameter(default=1e-3)
     monitor_metric: str = luigi.Parameter(default="val_loss")
     monitor_mode: str = luigi.Parameter(default="min")
+    # Constrained epoch selection: "<metric><op><value>[,...]" (e.g. "val_exposure_tv@10<=0.1").
+    # The kept epoch is the best monitor_metric among the epochs satisfying every clause, or the
+    # closest to feasibility when none does (mars_rec.selection). ID-neutral while empty.
+    monitor_constraint: str = luigi.Parameter(default="")
     generator_workers: int = luigi.IntParameter(default=0)
     pin_memory: bool = luigi.BoolParameter(default=False)
     # Lightning precision string (``"32-true"``, ``"16-mixed"``, ``"bf16-mixed"``).
@@ -830,6 +871,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         "ranking_item_group_column",
         "ranking_group_target",
         "ranking_group_position_weight",
+        "monitor_constraint",
     )
 
     # Ranking validation (``monitor_metric="val_ndcg@10"`` etc.): queries ranked per epoch.
@@ -1053,6 +1095,7 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
             extra_info=plot_meta,
             monitor_metric=self.monitor_metric,
             monitor_mode=self.monitor_mode,
+            constraint=self.monitor_constraint,
         )
         history_fig.savefig(
             ensure_parent_dir(get_plot_history_path(self.task_dir, legacy=False)),
@@ -1171,7 +1214,18 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
                 if monitor in hist_df.columns:
                     valid_vals = hist_df[monitor].dropna()
                     if len(valid_vals) > 0:
-                        if self.monitor_mode == "min":
+                        if self.constraints:
+                            # Same rule as the checkpoint (ConstrainedSelectionCallback).
+                            best_epoch, feasible = select_epoch(hist_df, monitor, self.monitor_mode, self.constraints)
+                            history_summary["constraint"] = ",".join(str(c) for c in self.constraints)
+                            history_summary["best_epoch_feasible"] = feasible
+                            if not feasible:
+                                logger.warning(
+                                    "No epoch satisfies monitor_constraint=%r: kept epoch %d, the closest to it",
+                                    self.monitor_constraint,
+                                    best_epoch,
+                                )
+                        elif self.monitor_mode == "min":
                             best_epoch = int(valid_vals.idxmin())
                         else:
                             best_epoch = int(valid_vals.idxmax())
@@ -1457,22 +1511,30 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         return cfg
 
     def _get_callbacks(self):
+        monitor, mode = self.selection_monitor
+        constrained = []
+        if self.constraints:
+            from mars_rec.torch.callbacks import ConstrainedSelectionCallback
+
+            # Before EarlyStopping: it publishes the score both callbacks monitor.
+            constrained = [ConstrainedSelectionCallback(self.monitor_metric, self.monitor_mode, self.constraints)]
         callbacks = [
             *self._get_extra_callbacks(),
+            *constrained,
             ModelCheckpoint(
                 dirpath=get_model_dir(self.task_dir),
                 filename=CHECKPOINT_NAME,
                 # Always overwrite ``weights.ckpt`` instead of writing ``weights-v1.ckpt``.
                 enable_version_counter=False,
                 save_top_k=1,
-                monitor=self.monitor_metric,
-                mode=self.monitor_mode,
+                monitor=monitor,
+                mode=mode,
             ),
             EarlyStopping(
                 patience=self.early_stopping_patience,
                 min_delta=self.early_stopping_min_delta,
-                monitor=self.monitor_metric,
-                mode=self.monitor_mode,
+                monitor=monitor,
+                mode=mode,
             ),
         ]
 
@@ -1503,8 +1565,8 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
             from mars_rec.torch.callbacks import DynamicNegativeMiningCallback
 
             callbacks.append(DynamicNegativeMiningCallback())
-        # Ranking metrics on the validation split every epoch, when monitored.
-        if self.monitored_ranking_metric:
+        # Ranking metrics on the validation split every epoch, when monitored / constrained / grouped.
+        if self.validation_ranking_enabled:
             from mars_rec.torch.callbacks import RankingValidationCallback
 
             callbacks.append(RankingValidationCallback(self._validation_ranking_metrics))
@@ -2515,7 +2577,11 @@ class SupervisedModelTraining(TorchModelTraining):
         """
         if not hasattr(self, "_val_ranking_setup"):
             if len(self.val_data_frame) == 0:
-                raise ValueError(f"monitor_metric={self.monitor_metric!r} needs a validation split (val_size > 0)")
+                raise ValueError(
+                    f"ranking the validation split every epoch (monitor_metric={self.monitor_metric!r}, "
+                    f"monitor_constraint={self.monitor_constraint!r}, "
+                    f"ranking_item_group_column={self.ranking_item_group_column!r}) needs a validation split (val_size > 0)"
+                )
             self._val_ranking_setup = (
                 self._prepare_ranking_queries(
                     self.val_data_frame, self.val_ranking_sample_size, "validation", "val_ranking_sample_size"
@@ -2533,6 +2599,7 @@ class SupervisedModelTraining(TorchModelTraining):
             n_catalog_items=len(self._full_catalog_idx()),
             candidate_source=candidate_source,
             seed=self.seed,
+            groups=self._ranking_item_groups(),
         )
         return result.metrics
 
