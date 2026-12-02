@@ -100,6 +100,9 @@ and does not start Luigi.
 | `early_stopping_min_delta` | `0.001` | Minimum change that counts as an improvement |
 | `monitor_metric` | `val_loss` | Metric monitored for early stopping and checkpointing. `val_<ranking metric>` (e.g. `val_ndcg@10`) ranks the validation split every epoch; see [Selecting epochs by ranking quality](../concepts/evaluation.md#selecting-epochs-by-ranking-quality) |
 | `monitor_mode` | `min` | `min` or `max`. Must be `max` for higher-is-better ranking metrics |
+| `ranking_item_group_column` | `""` | Column of the splits holding each item's group (a list value puts an item in several groups). Adds the [item-group exposure metrics](../concepts/evaluation.md#item-group-exposure) to the test ranking evaluation. Not part of the `task_id` while empty |
+| `ranking_group_target` | `uniform` | Target exposure share: `uniform`, `catalog` (each group's share of the catalogue) or JSON weights (`[1, 2, 1]` in sorted label order, or `{"Drama": 2}`). Not part of the `task_id` while `uniform` |
+| `ranking_group_position_weight` | `uniform` | Exposure of rank r in the share metrics: `uniform` (1 inside the top-k) or `dcg` (`1/log2(r+1)`). Not part of the `task_id` while `uniform` |
 | `val_ranking_sample_size` | `2000` | Validation queries ranked per epoch when `monitor_metric` is a ranking metric. Not part of the `task_id` while `2000` |
 | `precision` | `""` | Lightning precision (`32-true`, `16-mixed`, `bf16-mixed`). Empty means `16-mixed` on CUDA and `32-true` elsewhere |
 | `accumulate_grad_batches` | `1` | Optimizer step every N batches, for an effective batch of N × `batch_size` without the memory. Not part of the `task_id` while `1` |

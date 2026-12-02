@@ -38,6 +38,7 @@ Two helper functions are also exposed:
 
 import abc
 import gc
+import ast
 import json
 import logging
 import os
@@ -97,7 +98,11 @@ from mars_rec.data.dataset import (
 from mars_rec.evaluation import (
     ACCURACY_METRICS,
     DEFAULT_KS,
+    GROUP_TARGETS,
+    POSITION_WEIGHTS,
     InteractionHistory,
+    ItemGroups,
+    is_group_metric,
     RankingResult,
     build_ranking_queries,
     ranking_metric_names,
@@ -175,6 +180,7 @@ from mars_rec.utils.plot import (
     plot_confusion_matrix,
     plot_roc_curve,
     plot_precision_recall_curve,
+    plot_group_exposure,
     plot_ranking_metrics,
 )
 from mars_rec.utils.logging import banner, setup_logging
@@ -810,10 +816,20 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         "torch_compile",
         "torch_compile_params",
         "val_ranking_sample_size",
+        "ranking_item_group_column",
+        "ranking_group_target",
+        "ranking_group_position_weight",
     )
 
     # Ranking validation (``monitor_metric="val_ndcg@10"`` etc.): queries ranked per epoch.
     val_ranking_sample_size: int = luigi.IntParameter(default=2000)
+    # Item-group exposure fairness in the test ranking evaluation (mars_rec.evaluation.ItemGroups):
+    # the column holding each item's group (a list value = several groups), the target share
+    # ("uniform", "catalog" or JSON weights: a list in label order or {label: weight}) and the
+    # position weighting of exposure ("uniform" or "dcg"). Off while the column is empty.
+    ranking_item_group_column: str = luigi.Parameter(default="")
+    ranking_group_target: str = luigi.Parameter(default="uniform")
+    ranking_group_position_weight: str = luigi.ChoiceParameter(choices=list(POSITION_WEIGHTS), default="uniform")
 
     # Gradient accumulation: one optimizer step every N batches (effective batch = N × batch_size).
     accumulate_grad_batches: int = luigi.IntParameter(default=1)
@@ -1953,8 +1969,8 @@ class SupervisedModelTraining(TorchModelTraining):
         intervals: Optional[Dict[str, Dict[str, List[float]]]] = None,
     ) -> None:
         fig = plot_ranking_metrics(
-            metrics,
-            baseline,
+            {k: v for k, v in metrics.items() if not is_group_metric(k)},
+            {k: v for k, v in baseline.items() if not is_group_metric(k)},
             intervals=intervals,
             model_name=self.recommender_module_class.split(".")[-1],
             task_id=self.task_id,
@@ -1962,6 +1978,20 @@ class SupervisedModelTraining(TorchModelTraining):
         )
         if fig is not None:
             self._save_figure(fig, "ranking_metrics")
+        groups = self._ranking_item_groups()
+        if groups is not None:
+            ks = [k for k in DEFAULT_KS if k <= 10] or [min(DEFAULT_KS)]
+            fig = plot_group_exposure(
+                metrics,
+                dict(zip(groups.labels, groups.target.tolist())),
+                baseline,
+                k=max(ks),
+                model_name=self.recommender_module_class.split(".")[-1],
+                task_id=self.task_id,
+                extra_info=self._plot_metadata(),
+            )
+            if fig is not None:
+                self._save_figure(fig, "group_exposure")
 
     def _row_probabilities(self, dataset: Dataset) -> Tuple[np.ndarray, np.ndarray]:
         """Score every row of ``dataset``: ``(y_true, probabilities)`` as numpy arrays.
@@ -2140,6 +2170,77 @@ class SupervisedModelTraining(TorchModelTraining):
             n_items=max(item_map.values()) + 1 if item_map else 1,
         )
 
+    def _ranking_item_groups(self) -> Optional[ItemGroups]:
+        """Item groups for the exposure metrics, from ``ranking_item_group_column`` (``None`` when unset).
+
+        Each item's group is the first non-empty value of the column next to it in the
+        train / validation / test splits. A list value (or a string holding a Python list)
+        puts the item in several groups. Labels are the raw values, sorted.
+        """
+        column = self.ranking_item_group_column
+        if not column:
+            return None
+        if hasattr(self, "_cached_item_groups"):
+            return self._cached_item_groups
+        item_col = self.project_config.item_column.name
+        frames = []
+        for path in (self.train_data_frame_path, self.val_data_frame_path, self.test_data_frame_path):
+            if not os.path.exists(path):
+                continue
+            header = pd.read_csv(path, nrows=0).columns
+            if column not in header:
+                raise ValueError(
+                    f"ranking_item_group_column={column!r} is not a column of {path}; columns: {list(header)}"
+                )
+            frames.append(pd.read_csv(path, usecols=list(dict.fromkeys([item_col, column]))))
+        pairs = pd.concat(frames, ignore_index=True).dropna(subset=[column]).drop_duplicates(subset=[item_col])
+
+        def as_labels(value: Any) -> List[str]:
+            if isinstance(value, str) and value.startswith("[") and value.endswith("]"):
+                try:
+                    value = ast.literal_eval(value)
+                except (ValueError, SyntaxError):
+                    pass
+            if isinstance(value, (list, tuple, np.ndarray)):
+                return [str(v) for v in value]
+            return [str(value)]
+
+        item_map = self.index_mapping[item_col]
+        items = pairs[item_col]
+        item_idx = (items if items.dtype == object else items.astype(str)).map(item_map).fillna(0).astype(np.int64)
+        labels_per_item = [as_labels(v) for v in pairs[column]]
+        labels = sorted({label for item_labels in labels_per_item for label in item_labels})
+        position = {label: g for g, label in enumerate(labels)}
+        membership = np.zeros((max(item_map.values()) + 1, len(labels)))
+        for idx, item_labels in zip(item_idx, labels_per_item):
+            if idx > 0:
+                membership[idx, [position[label] for label in item_labels]] = 1.0
+
+        target: Any = self.ranking_group_target
+        if target not in GROUP_TARGETS:
+            try:
+                target = json.loads(target)
+            except json.JSONDecodeError as e:
+                raise ValueError(
+                    f"ranking_group_target must be one of {GROUP_TARGETS} or JSON weights, got {target!r}"
+                ) from e
+        self._cached_item_groups = ItemGroups.from_assignment(
+            membership=membership,
+            labels=labels,
+            target=target,
+            catalog=self._full_catalog_idx(),
+            position_weight=self.ranking_group_position_weight,
+        )
+        logger.info(
+            "Item groups (%s): %d groups, %d of %d catalogue items assigned, target %s",
+            column,
+            len(labels),
+            int((membership[self._full_catalog_idx()].sum(axis=1) > 0).sum()),
+            len(self._full_catalog_idx()),
+            np.round(self._cached_item_groups.target, 4).tolist(),
+        )
+        return self._cached_item_groups
+
     def _ranking_candidate_provider(self, query_rows: pd.DataFrame) -> Tuple[Optional[CandidateProvider], str]:
         """Candidate pool for the ranking evaluation and its protocol label.
 
@@ -2250,6 +2351,7 @@ class SupervisedModelTraining(TorchModelTraining):
             candidate_source=candidate_source,
             seed=self.seed,
             n_bootstrap=n_bootstrap,
+            groups=self._ranking_item_groups() if split == "test" else None,
         )
         return result, scores
 
