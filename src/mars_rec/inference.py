@@ -346,6 +346,23 @@ def _mask_indices(logits: torch.Tensor, exclude_indices: Optional[Sequence[int]]
     return logits
 
 
+def query_input_fn(dataset: Any, device: str = "cpu") -> Callable[[int], Tuple[Any, ...]]:
+    """``index -> inputs``: row ``index`` of ``dataset`` as the model receives it (one-row tensors on ``device``).
+
+    The same conversion the scoring loaders apply (``default_convert`` of the dataset's
+    numpy batch), in ``ProjectConfig.input_columns`` order: what
+    ``RerankQuery.inputs`` (:class:`mars_rec.reranking.RerankQuery`) holds.
+    """
+    from torch.utils.data._utils.collate import default_convert
+
+    def inputs(index: int) -> Tuple[Any, ...]:
+        x, _ = dataset[[int(index)]]
+        x = default_convert(list(x) if isinstance(x, (list, tuple)) else [x])
+        return tuple(t.to(device) if isinstance(t, torch.Tensor) else t for t in x)
+
+    return inputs
+
+
 def _rerank_predictions(
     reranker: Any,
     indices: np.ndarray,
@@ -358,8 +375,16 @@ def _rerank_predictions(
     params: Dict[str, Any],
     seed: Optional[int],
     index_mapping: Dict[str, Dict[Any, int]],
+    model: Optional[nn.Module] = None,
+    dataset: Any = None,
+    device: str = "cpu",
 ) -> List[np.ndarray]:
-    """Re-rank each row's top items (:func:`mars_rec.reranking.rerank_queries`); ``k`` item indices per row."""
+    """Re-rank each row's top items (:func:`mars_rec.reranking.rerank_queries`); ``k`` item indices per row.
+
+    The context carries the run directory, and for a reranker that asks for them the
+    loaded ``model``, each row's inputs (rows of ``dataset``) and the run's validation
+    reference group shares.
+    """
     from mars_rec.reranking import RerankContext, RerankQuery, rerank_queries
 
     if indices.ndim != 2 or (indices.shape[1] == 1 and len(rev_map) > 1):
@@ -368,7 +393,7 @@ def _rerank_predictions(
         )
     columns = list(reranker.required_item_columns())
     run_seed = int(params.get("seed", 42)) if seed is None else int(seed)
-    if columns:
+    if columns or getattr(reranker, "needs_validation_reference", False):
         from mars_rec.simulation.training import rerank_context_for_task
 
         context = rerank_context_for_task(task_dir, reranker, index_mapping, seed=run_seed)
@@ -377,12 +402,21 @@ def _rerank_predictions(
         context = RerankContext(
             n_items=n_items, rng=np.random.default_rng(run_seed), catalog=np.asarray(sorted(rev_map), dtype=np.int64)
         )
+    context.task_dir = task_dir
+    if getattr(reranker, "needs_model", False):
+        context.model = model.eval() if model is not None else None
+    if getattr(reranker, "needs_inputs", False) and dataset is not None:
+        context.query_inputs = query_input_fn(dataset, device)
+    from mars_rec.evaluation import _check_rerank_needs
+
+    _check_rerank_needs(reranker, context)
     ts_col = getattr(project_config, "timestamp_column_name", None)
     timestamps: List[Optional[float]] = [None] * len(indices)
     if ts_col and ts_col in df_processed.columns:
         values = pd.to_numeric(df_processed[ts_col], errors="coerce")
         timestamps = [None if pd.isna(v) else float(v) for v in values]
     queries = []
+    with_inputs = bool(getattr(reranker, "needs_inputs", False))
     for i, (row_idx, row_scores) in enumerate(zip(indices, scores)):
         valid = np.isfinite(row_scores) & np.isin(row_idx, list(rev_map))
         queries.append(
@@ -391,6 +425,7 @@ def _rerank_predictions(
                 scores=np.asarray(row_scores[valid], dtype=np.float64),
                 timestamp=timestamps[i],
                 index=i,
+                inputs=context.query_inputs(i) if with_inputs else None,
             )
         )
     served = rerank_queries(reranker, queries, k, context)
@@ -489,9 +524,9 @@ def run_inference(
     output_col = project_config.output_column.name
     reranker_obj = None
     if reranker is not None:
-        from mars_rec.reranking import load_reranker
+        from mars_rec.reranking import load_reranker, resolve_task_dir
 
-        reranker_obj = load_reranker(reranker, reranker_params)
+        reranker_obj = load_reranker(reranker, resolve_task_dir(reranker_params, task_dir))
     elif reranker_params:
         raise ValueError("reranker_params needs a reranker")
     depth = max(k, int(rerank_depth)) if reranker_obj is not None else k
@@ -537,6 +572,9 @@ def run_inference(
             params,
             seed,
             index_mapping,
+            model=model,
+            dataset=dataset,
+            device=device,
         )
 
     # --- 5. Reverse map ---

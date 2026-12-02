@@ -28,6 +28,21 @@ Where it runs:
 - ``mars-rec predict … --reranker …`` (:func:`mars_rec.inference.run_inference`)
   re-ranks the served top-k.
 
+What a reranker can see beyond the candidates is opt-in, with class attributes:
+
+- ``needs_model = True``: :attr:`RerankContext.model`, the trained module (``eval()``,
+  on the evaluation device), e.g. to call a learned correction head per step.
+- ``needs_inputs = True``: :attr:`RerankQuery.inputs`, the query's model inputs as the
+  evaluation scored them (one row per tensor, in ``forward()`` order).
+- ``needs_validation_reference = True``: :attr:`RerankContext.reference_group_shares`,
+  each item group's exposure share in the **plain** ranking of the **validation** split
+  (whatever split is re-ranked, so test numbers never leak), for calibrated baselines.
+
+:attr:`RerankContext.task_dir` is always the evaluated run's directory (``None`` outside
+a run), and the string ``"${task_dir}"`` in reranker parameters (``--reranker-params``,
+``--reranker-grid``) is replaced by it (:func:`resolve_task_dir`), so one grid file
+serves every run.
+
 Rerankers are referenced by dotted path, like models; the built-in ones are
 deliberately small and domain-agnostic (the item columns they use are
 parameters). Others belong in your project.
@@ -38,7 +53,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -58,6 +73,15 @@ class RerankContext:
         controller should drive (``exposure_tv@k``): the smallest evaluated ``k`` >= 10.
     :ivar position_weight: The evaluation's exposure position weight (``ranking_group_position_weight``):
         ``"uniform"`` or ``"dcg"``.
+    :ivar task_dir: Directory of the evaluated run (read its ``metadata.json`` / ``params.json``
+        through :mod:`mars_rec.utils.files`); ``None`` outside a run.
+    :ivar model: The trained module in ``eval()`` mode, on the evaluation device; only for a
+        reranker with ``needs_model = True``.
+    :ivar reference_group_shares: ``{group label: share}``, the plain ranking's exposure share
+        of each item group on the **validation** split (``group_share_<g>@exposure_k``); only for
+        a reranker with ``needs_validation_reference = True``.
+    :ivar query_inputs: ``index -> inputs`` of the evaluated queries (what fills
+        :attr:`RerankQuery.inputs` for ``needs_inputs = True``).
     """
 
     n_items: int
@@ -66,6 +90,10 @@ class RerankContext:
     catalog: Optional[np.ndarray] = None
     exposure_k: int = 10
     position_weight: str = "uniform"
+    task_dir: Optional[str] = None
+    model: Optional[Any] = field(default=None, repr=False)
+    reference_group_shares: Optional[Dict[str, float]] = None
+    query_inputs: Optional[Callable[[int], Tuple[Any, ...]]] = field(default=None, repr=False)
 
     def attribute(self, column: str) -> np.ndarray:
         if column not in self.item_attributes:
@@ -85,6 +113,9 @@ class RerankQuery:
     :ivar user: The query's user (index).
     :ivar timestamp: The query's timestamp, when the data has one.
     :ivar index: Position of the query in the evaluated set.
+    :ivar inputs: The query's model inputs (tensors with one row, in ``forward()`` order: what
+        ``encode_query`` / ``forward`` received when the query was scored); only for a reranker
+        with ``needs_inputs = True``.
     """
 
     candidates: np.ndarray
@@ -92,6 +123,7 @@ class RerankQuery:
     user: Any = None
     timestamp: Optional[float] = None
     index: int = 0
+    inputs: Optional[Tuple[Any, ...]] = field(default=None, repr=False)
 
 
 class Reranker:
@@ -103,6 +135,12 @@ class Reranker:
 
     stateful: bool = False
     batch: bool = False
+    #: Receive the trained module as :attr:`RerankContext.model`.
+    needs_model: bool = False
+    #: Receive each query's model inputs as :attr:`RerankQuery.inputs`.
+    needs_inputs: bool = False
+    #: Receive the plain validation ranking's group shares as :attr:`RerankContext.reference_group_shares`.
+    needs_validation_reference: bool = False
 
     def required_item_columns(self) -> List[str]:
         """Columns whose per-item values the reranker reads from :attr:`RerankContext.item_attributes`."""
@@ -336,6 +374,25 @@ class ExposureControllerReranker(Reranker):
         self._exposure += weights @ member
 
 
+TASK_DIR_PLACEHOLDER = "${task_dir}"
+
+
+def resolve_task_dir(params: Any, task_dir: Optional[str]) -> Any:
+    """``params`` with ``"${task_dir}"`` in string values replaced by ``task_dir`` (recursively).
+
+    :raises ValueError: when a value uses the placeholder and there is no run directory.
+    """
+    if isinstance(params, Mapping):
+        return {k: resolve_task_dir(v, task_dir) for k, v in params.items()}
+    if isinstance(params, (list, tuple)):
+        return type(params)(resolve_task_dir(v, task_dir) for v in params)
+    if isinstance(params, str) and TASK_DIR_PLACEHOLDER in params:
+        if not task_dir:
+            raise ValueError(f"reranker parameter {params!r} uses {TASK_DIR_PLACEHOLDER} outside a run")
+        return params.replace(TASK_DIR_PLACEHOLDER, str(task_dir))
+    return params
+
+
 def load_reranker(path_or_instance: Any, params: Optional[Mapping[str, Any]] = None) -> Reranker:
     """A :class:`Reranker` from an instance or a dotted class path plus keyword parameters."""
     if isinstance(path_or_instance, Reranker):
@@ -433,9 +490,12 @@ class RerankConfig:
     reranker: str
     params: Dict[str, Any] = field(default_factory=dict)
 
-    def build(self) -> Reranker:
-        """A fresh reranker instance (so stateful rerankers never share state across configurations)."""
-        return load_reranker(self.reranker, self.params)
+    def build(self, task_dir: Optional[str] = None) -> Reranker:
+        """A fresh reranker instance (so stateful rerankers never share state across configurations).
+
+        ``"${task_dir}"`` in the parameters becomes ``task_dir`` (:func:`resolve_task_dir`).
+        """
+        return load_reranker(self.reranker, resolve_task_dir(self.params, task_dir))
 
 
 def _format_value(value: Any) -> str:

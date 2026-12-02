@@ -1071,6 +1071,24 @@ def evaluate_rankings(
     )
 
 
+def _check_rerank_needs(reranker: Any, context: Any) -> None:
+    """Fail early when a reranker asks for what the context does not carry."""
+    missing = [
+        attr
+        for flag, attr, value in (
+            ("needs_model", "model", context.model),
+            ("needs_inputs", "query_inputs", context.query_inputs),
+            ("needs_validation_reference", "reference_group_shares", context.reference_group_shares),
+        )
+        if getattr(reranker, flag, False) and value is None
+    ]
+    if missing:
+        raise ValueError(
+            f"{type(reranker).__name__} needs {', '.join(missing)}, which this rerank context does not carry "
+            "(only the evaluation of a trained run provides them)"
+        )
+
+
 def _apply_reranker(
     reranker: Any,
     queries: RankingQueries,
@@ -1089,6 +1107,8 @@ def _apply_reranker(
     if context is None:
         n_items = int(max((int(p.max()) + 1 for p in pools if len(p)), default=0))
         context = RerankContext(n_items=max(n_items, int(n_catalog_items or 0)), rng=np.random.default_rng(seed))
+    _check_rerank_needs(reranker, context)
+    with_inputs = bool(getattr(reranker, "needs_inputs", False))
     rerank_inputs = [
         RerankQuery(
             candidates=pool,
@@ -1096,6 +1116,7 @@ def _apply_reranker(
             user=queries.users[i],
             timestamp=None if timestamps is None or timestamps[i] is None else float(timestamps[i]),
             index=i,
+            inputs=context.query_inputs(i) if with_inputs else None,
         )
         for i, pool in enumerate(pools)
     ]
