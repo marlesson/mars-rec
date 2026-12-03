@@ -54,6 +54,19 @@ with `--seed`. `--group-seeds` merges runs whose parameters differ only in `seed
 sample standard deviation over the seeds, `n_seeds`, and the task id of the newest run (`+N` others).
 Sorting uses the mean.
 
+"Differ only in `seed`" is checked on normalised parameters
+([`configuration_key`][mars_rec.run_config.configuration_key]), so two cases still merge:
+
+- **Runs that use another run** (`${run:base.toml}`): each seed references the base run of the same
+  seed, whose task id differs. The base's task id and seed are left out of the comparison. A seed
+  pinned with `?seed=42` stays in it, so runs pinned to different base seeds are different
+  configurations.
+- **Runs trained before a parameter existed**: a parameter that is left out of the task id at its
+  default (for example `run_references`, `monitor_constraint`) compares equal when it is missing or at
+  its default.
+
+The same rule applies in trade-off mode (`--budget`, `--pareto`) and to `--include-rerank-grids` rows.
+
 ## Batch prediction: `mars-rec predict`
 
 [`run_inference`][mars_rec.inference.run_inference] loads `params.json`, `model/weights.ckpt` and

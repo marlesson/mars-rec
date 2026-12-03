@@ -839,6 +839,8 @@ def results(
         click.echo("No training runs found.")
         return
 
+    from mars_rec.run_config import configuration_key
+
     # Build comparison table
     rows = []
     for run in runs:
@@ -876,7 +878,7 @@ def results(
                 row[k] = v
 
         row["task_id"] = run["task_id"]
-        row["_group"] = json.dumps({k: v for k, v in p.items() if k != "seed"}, sort_keys=True, default=str)
+        row["_group"] = configuration_key(p) if group_seeds else run["task_id"]
         row["_seed"] = p.get("seed")
         rows.append(row)
 
@@ -960,6 +962,7 @@ def _tradeoff_frame(runs, metrics, group_by, group_seeds, rerank_grids=None):
     import pandas as pd
 
     from mars_rec.tradeoff import aggregate_seeds, grid_rows, split_metrics
+    from mars_rec.run_config import configuration_key
 
     if group_by and group_by.startswith("re:"):
         try:
@@ -973,7 +976,7 @@ def _tradeoff_frame(runs, metrics, group_by, group_seeds, rerank_grids=None):
             {
                 "task_id": run["task_id"],
                 "group": _run_group(p, group_by),
-                "_config": json.dumps({k: v for k, v in p.items() if k != "seed"}, sort_keys=True, default=str),
+                "_config": configuration_key(p) if group_seeds else run["task_id"],
                 "source": "run",
                 **split_metrics(run["best_metrics"], run.get("val_eval"), metrics),
             }
