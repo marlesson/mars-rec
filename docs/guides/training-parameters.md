@@ -101,7 +101,8 @@ mars-rec run supervised --config student.toml --seeds 1,2,3
   passed on: the referenced file defines its own run.
 - The referenced run is a Luigi dependency. It is trained first when it has no `_SUCCESS` marker
   and reused when it has.
-- The run records each reference (task family, task id and parameters) in `run_references`, and the
+- The run records each reference (task family, task id and parameters, plus `pinned` when the query
+  string pins any) in `run_references`, and the
   value becomes the placeholder `run-ref://<key>`. The model, `predict`, `export` and `visualize`
   receive `OUTPUT_PATH/models/<family>/results/<task_id>`, so moving the outputs does not change
   the task id. Changing the referenced file changes the dependent run's task id.

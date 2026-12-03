@@ -291,6 +291,8 @@ def resolve_run_references(
             "task_id": task.task_id,
             "params": task.to_str_params(only_significant=True),
         }
+        if pins:  # only when pinned: an unpinned reference keeps the record (and the task id) it had
+            references[key]["pinned"] = sorted(pins)
         by_task[task.task_id] = key
         return key
 
@@ -315,6 +317,75 @@ def resolve_run_references(
     if references:
         out[REFERENCES_PARAM] = references
     return out
+
+
+def _json_value(value: Any) -> Any:
+    """``value`` as it reads back from ``params.json`` (tuples → lists, frozen dicts → dicts)."""
+    return json.loads(json.dumps(value, default=lambda o: dict(o)))
+
+
+def _neutral_defaults(task_cls: Optional[Type[luigi.Task]]) -> Dict[str, Any]:
+    """``{name: default}`` of the task's parameters left out of the task id at their default."""
+    if task_cls is None:
+        from mars_rec.simulation.training import SupervisedModelTraining
+
+        task_cls = SupervisedModelTraining
+    declared = dict(task_cls.get_params())
+    return {
+        name: _json_value(_default(declared[name]))
+        for name in getattr(task_cls, "_ID_NEUTRAL_AT_DEFAULT", ())
+        if name in declared
+    }
+
+
+def _normalize_references(references: Any, run_seed: Any) -> Dict[str, Any]:
+    """``run_references`` without what changes from one seed to the next of a configuration.
+
+    Each reference keeps its family and significant parameters; the ``task_id`` goes,
+    and so does the referenced run's ``seed`` when it followed this run's seed. A
+    pinned seed (``?seed=``, recorded in ``pinned``) stays. References recorded before
+    ``pinned`` existed count as pinned when their seed differs from this run's seed.
+    """
+    if isinstance(references, str):
+        references = json.loads(references) if references.strip() else {}
+    out: Dict[str, Any] = {}
+    for key, ref in (references or {}).items():
+        params = dict(ref.get("params") or {})
+        ref_seed = params.get("seed")
+        pinned = ref.get("pinned")
+        seed_pinned = "seed" in pinned if pinned is not None else str(ref_seed) != str(run_seed)
+        if not seed_pinned:
+            params.pop("seed", None)
+        if params.get(REFERENCES_PARAM):
+            params[REFERENCES_PARAM] = _normalize_references(params[REFERENCES_PARAM], ref_seed)
+        else:
+            params.pop(REFERENCES_PARAM, None)
+        out[key] = {"task_family": ref.get("task_family"), "params": params}
+    return out
+
+
+def configuration_key(params: Mapping[str, Any], task_cls: Optional[Type[luigi.Task]] = None) -> str:
+    """The key under which seeds of one configuration are averaged (``results --group-seeds``).
+
+    ``params`` (a run's ``params.json``) without ``seed``, normalised so that runs of the
+    same configuration compare equal:
+
+    - a parameter left out of the task id at its default (``_ID_NEUTRAL_AT_DEFAULT`` of
+      ``task_cls``, default :class:`~mars_rec.simulation.training.SupervisedModelTraining`)
+      is dropped when missing or at its default, so a run predating the parameter matches;
+    - ``run_references`` keep each referenced run's family and parameters, without its
+      task id and, unless pinned, without its seed (:func:`_normalize_references`).
+    """
+    p = dict(params)
+    seed = p.pop("seed", None)
+    for name, default in _neutral_defaults(task_cls).items():
+        if name in p and _json_value(p[name]) == default:
+            del p[name]
+    if p.get(REFERENCES_PARAM):
+        p[REFERENCES_PARAM] = _normalize_references(p[REFERENCES_PARAM], seed)
+    else:
+        p.pop(REFERENCES_PARAM, None)
+    return json.dumps(p, sort_keys=True, default=str)
 
 
 def referenced_task_dir(reference: Mapping[str, Any]) -> str:
