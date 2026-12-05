@@ -18,7 +18,7 @@ layers were removed, keeping a lean **data preparation â†’ supervised training â
   CSV logging (TensorBoard via the `tensorboard` extra), gradient clipping and LR schedulers.
 - :material-chart-line: **Ranking evaluation.** Ranks the full catalog for every test query and reports
   NDCG, HitRate, Precision, Recall, MRR and MAP, plus coverage, Gini, popularity and novelty, all
-  @{5, 10, 20}. Each run is compared with a most-popular baseline and ROC-AUC is included
+  @{5, 10, 20} by default (`ranking_ks`). Each run is compared with a most-popular baseline and ROC-AUC is included
   ([protocol](concepts/evaluation.md)).
 - :material-console: **One CLI.** `mars-rec` handles training, comparing runs, batch inference,
   re-evaluation and architecture diagrams.

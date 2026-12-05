@@ -1561,6 +1561,19 @@ def export(model_dir, task_id, fmt, output, data, batch_size, device):
     click.echo(f"Manifest: {os.path.join(target, 'export.json')}")
 
 
+def _parse_ks(value):
+    """``"1,5,10"`` → ``[1, 5, 10]`` (``--ks``); ``None`` stays ``None``."""
+    if value is None:
+        return None
+    try:
+        ks = [int(v) for v in str(value).split(",") if v.strip()]
+    except ValueError as exc:
+        raise click.BadParameter(f"comma-separated positive integers, got {value!r}", param_hint="--ks") from exc
+    if not ks or min(ks) < 1:
+        raise click.BadParameter(f"comma-separated positive integers, got {value!r}", param_hint="--ks")
+    return ks
+
+
 def _evaluate_reranker_grid(
     model_dir,
     grid_path,
@@ -1578,6 +1591,8 @@ def _evaluate_reranker_grid(
     batch_size,
     device,
     prefilter,
+    ks=None,
+    exposure_k=None,
 ):
     """``mars-rec evaluate --reranker-grid``: run the grid and print its summary / selection."""
     import pandas as pd
@@ -1609,14 +1624,18 @@ def _evaluate_reranker_grid(
             batch_size=batch_size,
             device=device,
             enable_prefilter=prefilter,
+            ks=ks,
+            exposure_k=exposure_k,
         )
     except (ValueError, TypeError) as exc:
         click.echo(f"Error: {exc}", err=True)
         raise SystemExit(1)
 
     summary = result["summary"]
-    shown = [c for c in ("ndcg@10", "recall@10", "coverage@10", "gini@10") if c in summary.columns]
-    shown += [c for c in summary.columns if c.startswith(("exposure", "group")) and c.endswith("@10")]
+    evaluated = sorted({int(c.split("@")[1]) for c in summary.columns if c.startswith("ndcg@")}) or [10]
+    k = exposure_k if exposure_k in evaluated else (10 if 10 in evaluated else evaluated[0])
+    shown = [c for c in (f"ndcg@{k}", f"recall@{k}", f"coverage@{k}", f"gini@{k}") if c in summary.columns]
+    shown += [c for c in summary.columns if c.startswith(("exposure", "group")) and c.endswith(f"@{k}")]
     click.echo("\n" + "=" * 60)
     click.echo(f"RERANKER GRID ({summary['config'].nunique()} configurations)")
     click.echo("=" * 60)
@@ -1700,6 +1719,21 @@ def _evaluate_reranker_grid(
     help="With --select: clauses the chosen configuration must satisfy on validation "
     "(e.g. 'exposure_tv@10<=0.05,coverage@10>=0.2').",
 )
+@click.option(
+    "--ks",
+    "ks",
+    default=None,
+    callback=lambda ctx, param, value: _parse_ks(value),
+    help="Comma-separated ranking cut-offs for this evaluation (e.g. 1,5,10); default: the run's ranking_ks. "
+    "No retraining.",
+)
+@click.option(
+    "--exposure-k",
+    type=int,
+    default=None,
+    help="Exposure cut-off given to rerankers (RerankContext.exposure_k); one of the cut-offs. "
+    "Default: the run's ranking_exposure_k, else the smallest k >= 10.",
+)
 def evaluate_cmd(
     model_dir,
     task_id,
@@ -1720,6 +1754,8 @@ def evaluate_cmd(
     reranker_grid,
     select_objective,
     constraint,
+    ks,
+    exposure_k,
 ):
     """Re-run evaluation on training splits or on a new external dataset.
 
@@ -1740,6 +1776,11 @@ def evaluate_cmd(
     Reranker grid, chosen on validation under a constraint (eval/rerank-grid/rerank/):
       mars-rec evaluate --task-id <ID> --reranker-grid grid.toml \\
         --select 'ndcg@10:max' --constraint 'exposure_tv@10<=0.05'
+
+    \b
+    Other cut-offs, e.g. the top slot of a slate (no retraining):
+      mars-rec evaluate --task-id <ID> --ks 1,5,10 --exposure-k 1 --reranker-grid grid.toml \\
+        --select 'hit_rate@1:max' --constraint 'exposure_tv@1<=0.1'
     """
     import sys
 
@@ -1779,6 +1820,8 @@ def evaluate_cmd(
             batch_size=batch_size,
             device=device,
             prefilter=prefilter,
+            ks=ks,
+            exposure_k=exposure_k,
         )
         return
     if select_objective or constraint:
@@ -1808,23 +1851,31 @@ def evaluate_cmd(
         click.echo(f"Error: {exc}", err=True)
         raise SystemExit(1)
 
-    results = run_evaluate(
-        task_dir=model_dir,
-        metrics=metrics_list,
-        ranking_metrics=ranking_metrics,
-        sample_size_eval=sample_size_eval,
-        batch_size=batch_size,
-        device=device,
-        eval_split=split,
-        data_path=data,
-        output_dir=output,
-        enable_prefilter=prefilter,
-        eval_name=eval_name,
-        reranker=reranker,
-        reranker_params=reranker_params,
-        rerank_depth=rerank_depth,
-        rerank_block_size=rerank_block_size,
-    )
+    try:
+        results = run_evaluate(
+            task_dir=model_dir,
+            metrics=metrics_list,
+            ranking_metrics=ranking_metrics,
+            sample_size_eval=sample_size_eval,
+            batch_size=batch_size,
+            device=device,
+            eval_split=split,
+            data_path=data,
+            output_dir=output,
+            enable_prefilter=prefilter,
+            eval_name=eval_name,
+            reranker=reranker,
+            reranker_params=reranker_params,
+            rerank_depth=rerank_depth,
+            rerank_block_size=rerank_block_size,
+            ks=ks,
+            exposure_k=exposure_k,
+        )
+    except ValueError as exc:
+        if "ranking_ks" not in str(exc) and "ranking_exposure_k" not in str(exc):
+            raise
+        click.echo(f"Error: {exc}", err=True)
+        raise SystemExit(1)
 
     # Print summary
     click.echo("\n" + "=" * 60)
