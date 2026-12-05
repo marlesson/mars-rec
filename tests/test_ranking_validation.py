@@ -30,7 +30,8 @@ RANKING = {"monitor_metric": "val_ndcg@10", "monitor_mode": "max"}
 )
 def test_monitored_ranking_metric(monitor, expected):
     mode = "max" if expected else "min"
-    assert build_training_task(monitor_metric=monitor, monitor_mode=mode).monitored_ranking_metric == expected
+    task = build_training_task(monitor_metric=monitor, monitor_mode=mode, ranking_ks=[3, 5, 10, 20])
+    assert task.monitored_ranking_metric == expected
 
 
 def test_accuracy_metric_requires_max_mode():

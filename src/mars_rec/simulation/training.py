@@ -845,11 +845,56 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
                 f"(got {self.monitor_mode!r}, which would keep the worst epoch)"
             )
         self.constraints = parse_constraints(self.monitor_constraint)
+        ks = self.eval_ks  # validates ranking_ks
+        _ = self.exposure_k  # validates ranking_exposure_k
         group_metrics = [m for m in [metric] + [self._val_ranking_name(c.metric) for c in self.constraints] if m]
+        for name in group_metrics:
+            k = int(name.rsplit("@", 1)[1]) if "@" in name else None
+            if k is not None and k not in ks:
+                raise ValueError(
+                    f"val_{name} (monitor_metric / monitor_constraint) is evaluated at k={k}, which is not in "
+                    f"ranking_ks={list(ks)}: add {k} to ranking_ks"
+                )
         if not self.ranking_item_group_column and any(is_group_metric(m) for m in group_metrics):
             raise ValueError(
                 "monitor_metric / monitor_constraint name an item-group exposure metric: set ranking_item_group_column"
             )
+
+    @property
+    def eval_ks(self) -> Tuple[int, ...]:
+        """The ranking cut-offs: ``ranking_ks`` (sorted, unique), or an evaluation's override (``--ks``)."""
+        ks = getattr(self, "_ks_override", None) or self.ranking_ks
+        try:
+            out = tuple(sorted({int(k) for k in ks}))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"ranking_ks must be positive integers, got {list(ks)}") from exc
+        if not out or out[0] < 1:
+            raise ValueError(f"ranking_ks must be positive integers, got {list(ks)}")
+        return out
+
+    @property
+    def exposure_k(self) -> int:
+        """The exposure cut-off rerankers drive (``RerankContext.exposure_k``) and the group plot shows.
+
+        ``ranking_exposure_k`` (or an evaluation's ``--exposure-k``), else the smallest k >= 10
+        in :attr:`eval_ks`, else the largest.
+        """
+        ks = self.eval_ks
+        override = getattr(self, "_exposure_k_override", None)
+        k = override if override is not None else self.ranking_exposure_k
+        if k is None:
+            return min((k for k in ks if k >= 10), default=max(ks))
+        if int(k) not in ks:
+            raise ValueError(f"ranking_exposure_k={k} must be one of ranking_ks={list(ks)}")
+        return int(k)
+
+    def set_evaluation_cutoffs(self, ks: Optional[Sequence[int]] = None, exposure_k: Optional[int] = None) -> None:
+        """Override ``ranking_ks`` / ``ranking_exposure_k`` for an evaluation of a trained run (``--ks``)."""
+        if ks:
+            self._ks_override = tuple(ks)
+        if exposure_k is not None:
+            self._exposure_k_override = int(exposure_k)
+        _ = (self.eval_ks, self.exposure_k)  # validate
 
     @property
     def monitored_ranking_metric(self) -> Optional[str]:
@@ -941,6 +986,8 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
         "ranking_item_group_column",
         "ranking_group_target",
         "ranking_group_position_weight",
+        "ranking_ks",
+        "ranking_exposure_k",
         "monitor_constraint",
         "negative_pairing",
         "negatives_per_positive",
@@ -956,6 +1003,11 @@ class TorchModelTraining(_BaseModelTraining, metaclass=abc.ABCMeta):
 
     # Ranking validation (``monitor_metric="val_ndcg@10"`` etc.): queries ranked per epoch.
     val_ranking_sample_size: int = luigi.IntParameter(default=2000)
+    # Cut-offs of every ranking evaluation (test, per-epoch validation, group exposure, reranker
+    # grids): ``<metric>@k`` for each k. ``ranking_exposure_k`` is the exposure cut-off rerankers
+    # drive (``RerankContext.exposure_k``); unset: the smallest k >= 10, else the largest k.
+    ranking_ks: Tuple[int, ...] = luigi.ListParameter(default=list(DEFAULT_KS))
+    ranking_exposure_k: Optional[int] = luigi.OptionalIntParameter(default=None)
     # How point-wise models are scored against the catalogue: ``auto`` uses the factorised
     # protocol (encode_query / score_matrix) when the model has it, ``expand`` always runs
     # forward() on every (query, item) row (debugging). Does not change the trained model.
@@ -2221,12 +2273,11 @@ class SupervisedModelTraining(TorchModelTraining):
             self._save_figure(fig, "ranking_metrics")
         groups = self._ranking_item_groups()
         if groups is not None:
-            ks = [k for k in DEFAULT_KS if k <= 10] or [min(DEFAULT_KS)]
             fig = plot_group_exposure(
                 metrics,
                 dict(zip(groups.labels, groups.target.tolist())),
                 baseline,
-                k=max(ks),
+                k=self.exposure_k,
                 model_name=self.recommender_module_class.split(".")[-1],
                 task_id=self.task_id,
                 extra_info=self._plot_metadata(),
@@ -2605,7 +2656,7 @@ class SupervisedModelTraining(TorchModelTraining):
             queries,
             scores,
             candidates,
-            ks=DEFAULT_KS,
+            ks=self.eval_ks,
             history=history,
             n_catalog_items=len(self._full_catalog_idx()),
             candidate_source=candidate_source,
@@ -2614,6 +2665,7 @@ class SupervisedModelTraining(TorchModelTraining):
             **rerank_kwargs,
             groups=self._ranking_item_groups() if split == "test" else None,
         )
+        result.protocol["exposure_k"] = self.exposure_k
         return result, scores
 
     def _ranking_timestamps(self, frame: pd.DataFrame, queries: Any) -> Optional[List[Optional[float]]]:
@@ -2706,7 +2758,7 @@ class SupervisedModelTraining(TorchModelTraining):
         columns = list(reranker.required_item_columns())
         attributes = self._item_attributes(columns) if columns else {}
         n_items = int(max(self.index_mapping[self.project_config.item_column.name].values(), default=2)) + 1
-        exposure_k = self._rerank_context_exposure_k()
+        exposure_k = self.exposure_k
         context = RerankContext(
             n_items=n_items,
             item_attributes=attributes,
@@ -2728,11 +2780,6 @@ class SupervisedModelTraining(TorchModelTraining):
         if getattr(reranker, "needs_validation_reference", False):
             context.reference_group_shares = self._validation_reference_group_shares(exposure_k)
         return context
-
-    @staticmethod
-    def _rerank_context_exposure_k() -> int:
-        """The exposure cut-off the evaluation reports (``exposure_tv@k``): the smallest ``k`` >= 10."""
-        return min((k for k in DEFAULT_KS if k >= 10), default=max(DEFAULT_KS))
 
     def _run_dir(self) -> Optional[str]:
         """The evaluated run's directory (``_source_task_dir`` when re-evaluating, else ``task_dir``)."""
@@ -2770,7 +2817,7 @@ class SupervisedModelTraining(TorchModelTraining):
                 queries,
                 scores,
                 candidates,
-                ks=DEFAULT_KS,
+                ks=self.eval_ks,
                 history=self._ranking_history(include_validation=False),
                 n_catalog_items=len(self._full_catalog_idx()),
                 candidate_source=source,
@@ -2809,7 +2856,7 @@ class SupervisedModelTraining(TorchModelTraining):
             queries,
             scores,
             candidates,
-            ks=DEFAULT_KS,
+            ks=self.eval_ks,
             history=history,
             n_catalog_items=len(self._full_catalog_idx()),
             candidate_source=candidate_source,
@@ -3035,6 +3082,8 @@ def run_rerank_grid(
     batch_size: Optional[int] = None,
     device: Optional[str] = None,
     enable_prefilter: bool = False,
+    ks: Optional[Sequence[int]] = None,
+    exposure_k: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Evaluate a grid of reranker configurations with one scoring pass per split.
 
@@ -3064,6 +3113,8 @@ def run_rerank_grid(
         batch_size: Override the batch size.
         device: Override the device.
         enable_prefilter: Rank the project's ``CandidateProvider`` pool instead of the full catalogue.
+        ks: Ranking cut-offs (default: the run's ``ranking_ks``).
+        exposure_k: Exposure cut-off given to the rerankers (default: the run's ``ranking_exposure_k`` rule).
 
     Returns:
         ``{"summary": DataFrame, "selection": DataFrame or None, "output_dir": str}``.
@@ -3096,6 +3147,7 @@ def run_rerank_grid(
     task = SupervisedModelTraining(**params)
     task._source_task_dir = task_dir
     task._enable_prefilter = bool(enable_prefilter)
+    task.set_evaluation_cutoffs(ks, exposure_k)
     root = os.path.join(get_eval_dir(task_dir, eval_name), "rerank")
     cfg = task.project_config
     rev_items = task.reverse_index_mapping[cfg.item_column.name]
@@ -3122,7 +3174,7 @@ def run_rerank_grid(
                 queries,
                 scores,
                 candidates,
-                ks=DEFAULT_KS,
+                ks=task.eval_ks,
                 history=history,
                 n_catalog_items=len(task._full_catalog_idx()),
                 candidate_source=source,
@@ -3134,6 +3186,7 @@ def run_rerank_grid(
                 timestamps=timestamps,
                 groups=groups,
             )
+            result.protocol["exposure_k"] = task.exposure_k
             out_dir = os.path.join(root, split, config.name)
             task._eval_output_dir = out_dir
             task._save_eval_results(
@@ -3147,7 +3200,7 @@ def run_rerank_grid(
             task._save_per_query_metrics(result, rev_users, rev_items)
             if split == "val" and config.reranker.endswith(".IdentityReranker") and groups is not None:
                 # The plain validation ranking: the reference of needs_validation_reference rerankers.
-                task._validation_reference_group_shares(task._rerank_context_exposure_k(), metrics=result.metrics)
+                task._validation_reference_group_shares(task.exposure_k, metrics=result.metrics)
             rows.append(
                 {
                     "split": split,
@@ -3187,6 +3240,8 @@ def run_evaluate(
     reranker_params: Optional[Dict[str, Any]] = None,
     rerank_depth: int = 100,
     rerank_block_size: int = 64,
+    ks: Optional[Sequence[int]] = None,
+    exposure_k: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Re-run post-training evaluation on an already-trained model.
 
@@ -3235,6 +3290,10 @@ def run_evaluate(
         reranker_params: Keyword arguments of the reranker class (with a dotted path).
         rerank_depth: Model candidates handed to the reranker per query.
         rerank_block_size: Queries per block for batch rerankers.
+        ks: Ranking cut-offs for this evaluation (default: the run's ``ranking_ks``); no retraining,
+            the task id is unchanged.
+        exposure_k: Exposure cut-off for this evaluation (default: the run's ``ranking_exposure_k`` rule);
+            one of the cut-offs.
 
     Returns:
         A dict with ``"val_metrics"``, ``"ranking_metrics"``, and
@@ -3294,6 +3353,7 @@ def run_evaluate(
     # Point the task to the actual directory on disk (Luigi may compute
     # a different task_id hash from the re-loaded params).
     task._source_task_dir = task_dir
+    task.set_evaluation_cutoffs(ks, exposure_k)
 
     # Opt-in candidate prefilter: rank the project's
     # ``candidate_provider_factory`` pool instead of the full catalog.

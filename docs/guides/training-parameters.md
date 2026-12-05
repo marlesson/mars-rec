@@ -146,6 +146,8 @@ whether they are complete), and `mars-rec sweep --dry-run` prints them for each 
 | `ranking_item_group_column` | `""` | Column of the splits holding each item's group (a list value puts an item in several groups). Adds the [item-group exposure metrics](../concepts/evaluation.md#item-group-exposure) to the test ranking evaluation. Not part of the `task_id` while empty. Also ranks the validation split every epoch, logging `val_<exposure metric>` to `history.csv` |
 | `ranking_group_target` | `uniform` | Target exposure share: `uniform`, `catalog` (each group's share of the catalogue) or JSON weights (`[1, 2, 1]` in sorted label order, or `{"Drama": 2}`). Not part of the `task_id` while `uniform` |
 | `ranking_group_position_weight` | `uniform` | Exposure of rank r in the share metrics: `uniform` (1 inside the top-k) or `dcg` (`1/log2(r+1)`). Not part of the `task_id` while `uniform` |
+| `ranking_ks` | `[5, 10, 20]` | Cut-offs of every ranking evaluation (test, per-epoch `val_<metric>@k`, group exposure, reranker grids). E.g. `[1, 5, 10]` for slate re-ranking. `monitor_metric` / `monitor_constraint` must use one of them. Not part of the `task_id` at the default |
+| `ranking_exposure_k` | unset | Exposure cut-off given to rerankers (`RerankContext.exposure_k`) and shown in `group_exposure.png`; one of `ranking_ks`. Unset: the smallest `k ≥ 10`, else the largest. Not part of the `task_id` while unset |
 | `val_ranking_sample_size` | `2000` | Validation queries ranked per epoch when `monitor_metric` is a ranking metric. Not part of the `task_id` while `2000` |
 | `precision` | `""` | Lightning precision (`32-true`, `16-mixed`, `bf16-mixed`). Empty means `16-mixed` on CUDA and `32-true` elsewhere |
 | `accumulate_grad_batches` | `1` | Optimizer step every N batches, for an effective batch of N × `batch_size` without the memory. Not part of the `task_id` while `1` |
@@ -231,7 +233,7 @@ directory. The run is mirrored to `<uri>/<task_id>/` after every epoch, restored
 | Parameter | Default | Description |
 |---|---|---|
 | `metrics` | `["loss"]` | Metrics logged during training (see [`METRIC_REGISTRY`](extending.md#adding-a-metric)) |
-| `ranking_metrics` | `False` | Run the [ranking evaluation](../concepts/evaluation.md) on the test split (accuracy + beyond-accuracy metrics @{5, 10, 20}, popularity baseline, ROC-AUC) |
+| `ranking_metrics` | `False` | Run the [ranking evaluation](../concepts/evaluation.md) on the test split (accuracy + beyond-accuracy metrics at `ranking_ks`, popularity baseline, ROC-AUC) |
 | `sample_size_eval` | `None` | Cap the number of ranking queries (and ROC-AUC rows) evaluated. Full-catalog scoring costs `queries × catalog` forward passes |
 
 ## Hardware and data loading

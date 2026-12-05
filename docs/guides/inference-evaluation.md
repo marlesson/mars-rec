@@ -161,7 +161,7 @@ Each evaluation writes `metrics.json`, `predictions.csv` and `plots/` to its own
 Pass `--name <name>` to choose the directory yourself (`test` is reserved for the original splits),
 or `--output <dir>` to write the same files somewhere else. Metrics include the
 [ranking evaluation](../concepts/evaluation.md) (full-catalog ranking, accuracy and beyond-accuracy
-metrics @{5, 10, 20}, most-popular baseline) and ROC-AUC. ROC-AUC is omitted when the evaluated
+metrics at the run's `ranking_ks`, @{5, 10, 20} by default, or `--ks 1,5,10` for this evaluation only; most-popular baseline) and ROC-AUC. ROC-AUC is omitted when the evaluated
 split has a single class, since it is undefined there.
 
 `--prefilter` ranks the pool of the project's

@@ -55,7 +55,16 @@ catalogue for each input row. On the synthetic matrix factorisation (32 factors,
 
 ## Metrics
 
-All metrics are reported at `k ∈ {5, 10, 20}`. For a query, `R` is its relevant set and `hits` are
+All metrics are reported at every cut-off of `ranking_ks`, `k ∈ {5, 10, 20}` by default. Set
+`ranking_ks = [1, 5, 10]` when the top slot matters, for example re-ranking logged impression slates
+of ~20 items, where `hit_rate@10` is nearly saturated and `hit_rate@1` / `exposure_tv@1` are what
+counts. The group exposure metrics, the per-epoch `val_<metric>@k` and the reranker grids use the
+same cut-offs, and a `monitor_metric` / `monitor_constraint` at a `k` outside them fails at start-up.
+`ranking_exposure_k` is the exposure cut-off given to rerankers (`RerankContext.exposure_k`, also the
+`k` of `group_exposure.png`); unset, it is the smallest `k ≥ 10`, else the largest. To evaluate a
+trained run at other cut-offs without retraining, use
+`mars-rec evaluate --task-id <ID> --ks 1,5,10 [--exposure-k 1] [--reranker-grid grid.toml]`; the
+cut-offs used are recorded in the protocol (`ks`, `exposure_k`). For a query, `R` is its relevant set and `hits` are
 the relevant items in its top-k.
 
 | Metric | Definition |
