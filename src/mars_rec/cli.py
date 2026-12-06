@@ -1343,6 +1343,38 @@ def _align_per_query(frames: dict, intersect: bool):
     "paired by seed, and one pooled test is run per pair.",
 )
 @click.option(
+    "--target",
+    default=None,
+    help="Matched mode: the unit under test ('<run>' or '<run>:<grid>/<config>'), compared against the "
+    "--against grid configuration chosen at its --match level.",
+)
+@click.option(
+    "--against",
+    default=None,
+    help="Matched mode: a baseline reranker grid '<run>:<grid>[/<family>]' (every family but identity "
+    "when no family is given).",
+)
+@click.option(
+    "--match",
+    "match_spec",
+    default=None,
+    help="Matched mode: '<metric><op>target[,...]' (or a number instead of target), checked on --select-on, "
+    "e.g. 'exposure_tv@1<=target'.",
+)
+@click.option(
+    "--objective",
+    default="ndcg@10:max",
+    show_default=True,
+    help="Matched mode: '<metric>[:max|min]' the baseline configuration is chosen by, among the matched ones.",
+)
+@click.option(
+    "--select-on",
+    type=click.Choice(["val", "test"]),
+    default="val",
+    show_default=True,
+    help="Matched mode: split the match and the choice are made on ('test' is optimistic).",
+)
+@click.option(
     "--grid-split",
     type=click.Choice(["val", "test"]),
     default="test",
@@ -1366,6 +1398,11 @@ def compare(
     configs,
     grid_split,
     group_seeds,
+    target,
+    against,
+    match_spec,
+    objective,
+    select_on,
 ):
     """Paired significance tests between runs evaluated on the same test queries.
 
@@ -1394,7 +1431,23 @@ def compare(
     test runs on these means, so a small effect with the same sign in every seed is
     not split into several underpowered tests. The interval covers the sampling of
     users for this set of seeds, not the variation between training seeds.
+
+    Matched mode (``--target``, ``--against``, ``--match``): compare a method with a
+    post-processing baseline **at the same level** of a constraint metric. Per
+    family of the baseline grid, the configuration with the best ``--objective``
+    among those meeting ``--match`` against the target's own value is chosen on
+    ``--select-on`` (val), then the pair is tested on test (A = baseline, B = target).
+    With ``--group-seeds``, one configuration is chosen per seed and the test is pooled.
     """
+    if target is not None or against is not None or match_spec is not None:
+        if target is None or against is None or match_spec is None:
+            raise click.UsageError("the matched mode needs --target, --against and --match")
+        if task_ids is not None or units is not None or grid_name is not None or configs is not None:
+            raise click.UsageError("--target / --against replace --task-ids, --units and --grid")
+        return _compare_matched(
+            target, against, match_spec, objective, select_on, metrics, eval_name, group_seeds,
+            test_name, n_resamples, level, seed, by, holm, intersect, as_json,
+        )  # fmt: skip
     if (task_ids is None) == (units is None):
         raise click.UsageError("give either --task-ids or --units")
     if units is not None or group_seeds:
@@ -1524,6 +1577,230 @@ def _seed_groups(units) -> list:
     return [[runs[s] for s in seeds] for runs in expanded]
 
 
+def _split_against(against: str) -> Tuple[str, str, Optional[str]]:
+    """``<run>:<grid>[/<family>]`` → ``(run, grid, family or None)``; ``<run>`` may be a ``run:`` reference."""
+    from mars_rec.run_config import has_run_file_extension, is_run_spec
+
+    run, grid_config = _split_unit(against)
+    if grid_config is None:
+        run, sep, grid_config = against.rpartition(":")
+        if not sep or not run or (is_run_spec(against) and not has_run_file_extension(run.partition("?")[0])):
+            raise click.BadParameter(f"{against!r}: expected '<run>:<grid>[/<family>]'", param_hint="--against")
+    grid, _, family = grid_config.partition("/")
+    if not grid:
+        raise click.BadParameter(f"{against!r}: expected '<run>:<grid>[/<family>]'", param_hint="--against")
+    return run, grid, family or None
+
+
+def _grid_summary(run_dir: str, grid: str, required: bool = True):
+    """``eval/<grid>/rerank/summary.csv`` of a run (``None`` when absent and not ``required``)."""
+    import pandas as pd
+
+    from mars_rec.utils.files import get_eval_dir
+
+    path = os.path.join(get_eval_dir(run_dir, grid), "rerank", "summary.csv")
+    if not os.path.exists(path):
+        if not required:
+            return None
+        raise click.UsageError(
+            f"{path} does not exist: run mars-rec evaluate --task-id {os.path.basename(run_dir)} "
+            f"--reranker-grid <grid.toml> --name {grid}"
+        )
+    return pd.read_csv(path)
+
+
+def _target_values(target: str, grid: str, metrics, splits=("val", "test")) -> dict:
+    """``{split: (values, source)}`` of the target's ``metrics``, from the most comparable source.
+
+    A grid configuration reads its grid's ``summary.csv``. A run reads, in order,
+    the ``identity`` row of its own grid named ``grid`` (same protocol and query
+    sample as the baseline grid), then ``eval/<split>`` (``metadata.json`` for
+    test), then the kept epoch's ``val_<m>``.
+    """
+    import math
+
+    from mars_rec.tradeoff import grid_value
+
+    run, grid_config = _split_unit(target)
+    run_dir = _run_dir(run)
+    if grid_config is not None:
+        own_grid, _, config = grid_config.partition("/")
+        summary = _grid_summary(run_dir, own_grid)
+        source = f"grid {own_grid!r}, configuration {config!r}"
+        return {s: ({m: grid_value(summary, config, s, m) for m in metrics}, source) for s in splits}
+    out = {}
+    summary = _grid_summary(run_dir, grid, required=False)
+    loaded = _load_run(run_dir) or {"best_metrics": {}, "val_eval": {}}
+    for split in splits:
+        if summary is not None and (summary["config"] == "identity").any():
+            values = {m: grid_value(summary, "identity", split, m) for m in metrics}
+            if all(v == v for v in values.values()):
+                out[split] = (values, f"identity of its grid {grid!r} (same queries as the baseline grid)")
+                continue
+        if split == "test":
+            values = {m: float(loaded["best_metrics"].get(m, math.nan)) for m in metrics}
+            out[split] = (values, "eval/test (metadata.json)")
+            continue
+        values = {m: float(loaded["val_eval"].get(m, math.nan)) for m in metrics}
+        if all(v == v for v in values.values()):
+            out[split] = (values, "eval/val")
+            continue
+        values = {m: float(loaded["best_metrics"].get(f"val_{m}", math.nan)) for m in metrics}
+        out[split] = (values, "the kept epoch (val_ranking_sample_size queries)")
+    return out
+
+
+def _compare_matched(
+    target, against, match_spec, objective, select_on, metrics, eval_name, group_seeds,
+    test_name, n_resamples, level, seed, by, holm, intersect, as_json,
+):  # fmt: skip
+    """``compare --target --against --match``: the baseline grid configuration matched to the target, tested."""
+    import math
+
+    import pandas as pd
+
+    from mars_rec.stats import holm as holm_adjust
+    from mars_rec.tradeoff import grid_value, matched_selection, parse_match, parse_objective
+
+    try:
+        clauses = parse_match(match_spec)
+        obj = parse_objective(objective)
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
+    against_run, grid, family = _split_against(against)
+    if group_seeds:
+        targets, baselines = _seed_groups([target, against_run])
+    else:
+        targets, baselines = [target], [against_run]
+    matched = list(dict.fromkeys(c.metric for c in clauses))
+
+    per_family: dict = {}
+    sources = set()
+    for t, a in zip(targets, baselines):
+        summary = _grid_summary(_run_dir(a), grid)
+        values = _target_values(t, grid, matched)
+        target_sel, source = values[select_on]
+        sources.add(source)
+        missing = [m for m, v in target_sel.items() if v != v]
+        if missing:
+            raise click.UsageError(f"target {t}: no {select_on} value for {missing} ({source})")
+        try:
+            chosen = matched_selection(summary, target_sel, clauses, obj, family, select_on)
+        except ValueError as e:
+            raise click.UsageError(f"{a}:{grid}: {e}") from e
+        for record in chosen:
+            entry = per_family.setdefault(record["family"], {"family": record["family"], "seeds": []})
+            config = record["config"]
+            entry["seeds"].append(
+                {
+                    "target": t,
+                    "baseline": a,
+                    "config": config,
+                    "n_candidates": record["n_candidates"],
+                    "n_feasible": record["n_feasible"],
+                    "matched": {
+                        m: {
+                            **{f"target_{s}": values[s][0][m] for s in ("val", "test")},
+                            **{
+                                f"baseline_{s}": grid_value(summary, config, s, m) if config else math.nan
+                                for s in ("val", "test")
+                            },
+                        }
+                        for m in matched
+                    },
+                }
+            )
+
+    results, test_rows = [], []
+    for fam, entry in per_family.items():
+        seeds = entry["seeds"]
+        feasible = all(s["config"] is not None for s in seeds)
+        record = {"family": fam, "feasible": feasible, "configs": [s["config"] for s in seeds], "seeds": seeds}
+        if feasible:
+            aligned = [
+                _align_per_query(
+                    {
+                        "baseline": _load_unit(f"{s['baseline']}:{grid}/{s['config']}", eval_name, "test"),
+                        "target": _load_unit(s["target"], eval_name, "test"),
+                    },
+                    intersect,
+                )
+                for s in seeds
+            ]
+            rows = _paired_rows(aligned, [("baseline", "target")], metrics, test_name, n_resamples, level, seed, by)
+            for row in rows:
+                row["family"] = fam
+            record["tests"] = rows
+            test_rows.extend(rows)
+        results.append(record)
+    if holm and test_rows:
+        for row, p in zip(test_rows, holm_adjust([r["p_value"] for r in test_rows])):
+            row["p_holm"] = float(p)
+
+    header = {
+        "target": target,
+        "against": against,
+        "match": [str(c) for c in clauses],
+        "objective": f"{obj[0]}:{obj[1]}",
+        "select_on": select_on,
+        "target_source": sorted(sources),
+        "by": by,
+        "n_seeds": len(targets),
+    }
+    if select_on == "val" and not all(src.startswith(("identity", "grid")) for src in sources):
+        click.echo(
+            "Warning: the target's validation values do not come from a reranker grid: they may use another "
+            f"query sample than the baseline grid's validation. Run `mars-rec evaluate --reranker-grid ... "
+            f"--name {grid}` on the target to match on the same queries.",
+            err=True,
+        )
+    if as_json:
+        click.echo(json.dumps({**header, "results": results}, indent=2, default=float))
+        return
+
+    click.echo(
+        f"Target {target} vs baseline grid {against} ({len(targets)} seed(s)). Per family: best "
+        f"{obj[0]} ({obj[1]}) on {select_on} among the configurations meeting {', '.join(map(str, clauses))}; "
+        f"then paired by {by} on test. A = baseline, B = target, difference = B - A."
+    )
+    click.echo(f"Target {select_on} values from: {'; '.join(sorted(sources))}")
+    if select_on == "test":
+        click.echo("WARNING: matching on the test split; the reported test numbers are optimistic.")
+
+    def mean(values):
+        values = [v for v in values if v == v]
+        return sum(values) / len(values) if values else math.nan
+
+    lines = []
+    for record in results:
+        configs = ";".join(c or "—" for c in record["configs"])
+        base = {"family": record["family"], "config": configs}
+        for m in matched:
+            for s in ("val", "test"):
+                t_val = mean([x["matched"][m][f"target_{s}"] for x in record["seeds"]])
+                b_val = mean([x["matched"][m][f"baseline_{s}"] for x in record["seeds"]])
+                base[f"{m} {s} (A / B)"] = f"{_fmt(b_val)} / {_fmt(t_val)}"
+        if not record["feasible"]:
+            counts = ", ".join(f"{x['n_feasible']}/{x['n_candidates']}" for x in record["seeds"])
+            lines.append({**base, "metric": "infeasible", "B - A": f"(feasible configurations per seed: {counts})"})
+            continue
+        pct = int(round(level * 100))
+        for row in record["tests"]:
+            lines.append(
+                {
+                    **base,
+                    "metric": row["metric"],
+                    "mean A": f"{row['mean_a']:.4f}",
+                    "mean B": f"{row['mean_b']:.4f}",
+                    "B - A": f"{row['difference']:+.4f}",
+                    f"{pct}% CI": f"[{row['ci_low']:+.4f}, {row['ci_high']:+.4f}]",
+                    "p": f"{row['p_value']:.4g}",
+                    **({"p (Holm)": f"{row['p_holm']:.4g}"} if holm else {}),
+                }
+            )
+    click.echo(pd.DataFrame(lines).fillna("").to_string(index=False))
+
+
 def _split_unit(unit: str) -> Tuple[str, Optional[str]]:
     """``<run>[:<grid>/<config>]`` → ``(run, "<grid>/<config>" or None)``; ``<run>`` may be a ``run:`` reference.
 
@@ -1584,6 +1861,30 @@ def _pooled_values(aligned_by_seed, a, b, metric, by):
     return frame["a"].to_numpy(), frame["b"].to_numpy(), per_seed
 
 
+def _paired_rows(aligned_by_seed, pairs, metrics, test_name, n_resamples, level, seed, by) -> list:
+    """One record per metric and ``(a, b)`` pair: the paired test on the values pooled over seeds."""
+    from mars_rec.stats import PAIRED_TESTS
+
+    reference = aligned_by_seed[0][pairs[0][0]]
+    for metric in metrics:
+        if metric not in reference.columns:
+            available = [c for c in reference.columns if "@" in c]
+            raise click.BadParameter(
+                f"{metric!r} is not in per_query.parquet; available: {available}", param_hint="--metric"
+            )
+    test = PAIRED_TESTS[test_name]
+    rows = []
+    for metric in metrics:
+        for a, b in pairs:
+            va, vb, per_seed = _pooled_values(aligned_by_seed, a, b, metric, by)
+            result = test(va, vb, n_resamples=n_resamples, level=level, seed=seed)
+            row = {"metric": metric, "a": a, "b": b, **result.to_dict()}
+            if len(aligned_by_seed) > 1:
+                row.update(n_seeds=len(aligned_by_seed), per_seed_difference=per_seed)
+            rows.append(row)
+    return rows
+
+
 def _compare_aligned(aligned_by_seed, ids, metrics, test_name, n_resamples, level, seed, by, holm, as_json):
     """The paired tests of ``compare`` on per-query frames aligned by :func:`_align_per_query`.
 
@@ -1594,29 +1895,16 @@ def _compare_aligned(aligned_by_seed, ids, metrics, test_name, n_resamples, leve
 
     import pandas as pd
 
-    from mars_rec.stats import PAIRED_TESTS, holm as holm_adjust
+    from mars_rec.stats import holm as holm_adjust
 
     reference = aligned_by_seed[0][ids[0]]
-    for metric in metrics:
-        if metric not in reference.columns:
-            available = [c for c in reference.columns if "@" in c]
-            raise click.BadParameter(
-                f"{metric!r} is not in per_query.parquet; available: {available}", param_hint="--metric"
-            )
     n_seeds = len(aligned_by_seed)
     n_queries = [len(aligned[ids[0]]) for aligned in aligned_by_seed]
-
-    test = PAIRED_TESTS[test_name]
-    rows = []
-    for metric in metrics:
-        for a, b in itertools.combinations(ids, 2):
-            va, vb, per_seed = _pooled_values(aligned_by_seed, a, b, metric, by)
-            result = test(va, vb, n_resamples=n_resamples, level=level, seed=seed)
-            row = {"metric": metric, "a": a, "b": b, **result.to_dict()}
-            if n_seeds > 1:
-                row.update(n_seeds=n_seeds, per_seed_difference=per_seed)
-            rows.append(row)
-    table = pd.DataFrame(rows)
+    table = pd.DataFrame(
+        _paired_rows(
+            aligned_by_seed, list(itertools.combinations(ids, 2)), metrics, test_name, n_resamples, level, seed, by
+        )
+    )
     if holm:
         table["p_holm"] = holm_adjust(table["p_value"].to_numpy())
 

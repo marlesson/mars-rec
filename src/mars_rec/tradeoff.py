@@ -291,3 +291,97 @@ __all__ = [
     "parse_objectives",
     "split_metrics",
 ]
+
+
+# ---------------------------------------------------------------------------
+# Matched comparison: a baseline grid configuration at the target's level (compare --target / --against)
+# ---------------------------------------------------------------------------
+
+_MATCH = re.compile(r"^\s*([A-Za-z_][\w@.\-]*)\s*(<=|>=|<|>)\s*(target|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*$")
+
+
+@dataclass(frozen=True)
+class MatchClause:
+    """``metric op target`` (the target's own value) or ``metric op <number>``."""
+
+    metric: str
+    op: str
+    rhs: Optional[float]  # None: the target's value
+
+    def constraint(self, target_values: Mapping[str, float]) -> Constraint:
+        bound = target_values.get(self.metric, math.nan) if self.rhs is None else self.rhs
+        return Constraint(self.metric, self.op, float(bound))
+
+    def __str__(self) -> str:
+        return f"{self.metric}{self.op}{'target' if self.rhs is None else f'{self.rhs:g}'}"
+
+
+def parse_match(text: str) -> List[MatchClause]:
+    """``"exposure_tv@1<=target,coverage@10>=0.2"`` → clauses.
+
+    :raises ValueError: an empty text or a clause that is not ``<metric><op><target|number>``.
+    """
+    clauses = []
+    for part in str(text or "").split(","):
+        if not part.strip():
+            continue
+        match = _MATCH.match(part)
+        if not match:
+            raise ValueError(
+                f"match clause {part.strip()!r} must be '<metric><op>target' or '<metric><op><number>' "
+                "with op in <=, >=, <, > (e.g. 'exposure_tv@1<=target')"
+            )
+        rhs = None if match.group(3) == "target" else float(match.group(3))
+        clauses.append(MatchClause(match.group(1), match.group(2), rhs))
+    if not clauses:
+        raise ValueError("--match needs at least one clause, e.g. 'exposure_tv@1<=target'")
+    return clauses
+
+
+def matched_selection(
+    summary: pd.DataFrame,
+    target_values: Mapping[str, float],
+    clauses: Sequence[MatchClause],
+    objective: Tuple[str, str],
+    family: Optional[str] = None,
+    select_on: str = "val",
+) -> List[Dict[str, Any]]:
+    """Per family of a reranker grid, the best ``objective`` among the configurations that meet ``clauses``.
+
+    The clauses are checked on the ``select_on`` rows of ``summary`` (a grid's
+    ``summary.csv``) against ``target_values`` (the target's values on that
+    split). Ties keep the configuration listed first in the grid. ``identity``
+    is left out; ``family`` restricts the choice to one family. Every family gets
+    a record, with ``config`` ``None`` when no configuration is feasible.
+
+    :raises ValueError: an unknown family, or a metric the grid does not have.
+    """
+    _check_split(select_on)
+    metric, mode = objective
+    needed = [metric] + [c.metric for c in clauses]
+    missing = [m for m in dict.fromkeys(needed) if m not in summary.columns]
+    if missing:
+        raise ValueError(f"the grid has no {missing} (available: {[c for c in summary.columns if '@' in c]})")
+    rows = summary[summary["config"] != "identity"]
+    families = list(dict.fromkeys(rows["family"]))
+    if family is not None:
+        if family not in families:
+            raise ValueError(f"the grid has no family {family!r} (families: {families})")
+        families = [family]
+    constraints = [c.constraint(target_values) for c in clauses]
+    out = []
+    for fam in families:
+        part = rows[(rows["family"] == fam) & (rows["split"] == select_on)]
+        ok = part[[all(c.violation(_number(r[c.metric])) == 0.0 for c in constraints) for _, r in part.iterrows()]]
+        record: Dict[str, Any] = {"family": fam, "n_candidates": len(part), "n_feasible": len(ok), "config": None}
+        if len(ok):
+            values = ok[metric].astype(float)
+            record["config"] = ok.loc[values.idxmax() if mode == "max" else values.idxmin(), "config"]
+        out.append(record)
+    return out
+
+
+def grid_value(summary: pd.DataFrame, config: str, split: str, metric: str) -> float:
+    """``metric`` of one configuration on one split of a grid's ``summary.csv`` (NaN when absent)."""
+    rows = summary[(summary["config"] == config) & (summary["split"] == split)]
+    return _number(rows[metric].iloc[0]) if len(rows) and metric in rows else math.nan
