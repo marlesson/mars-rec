@@ -265,6 +265,47 @@ The interval covers the sampling of users **for this set of seeds**. It does not
 the difference would move with other training seeds. Read the per-seed differences next to it:
 a pooled p below 0.05 with seeds of both signs is a weaker claim than five positive seeds.
 
+### Comparing at the same constraint level
+
+To claim that a method beats a post-processing baseline (FairCo, a controller, MMR, ...), compare
+them **at the same fairness level**. The baseline has a strength knob, and its accuracy depends on
+how hard it pushes. A fixed baseline configuration mixes the effect of the method with the effect of
+the fairness level. The matched mode chooses the baseline's configuration at the target's level, on
+validation:
+
+```bash
+mars-rec compare --target <RUN> --against <BASE_RUN>:rerank-grid \
+    --match 'exposure_tv@1<=target' --objective hit_rate@1:max --metric hit_rate@1 [--group-seeds]
+```
+
+1. `--against <run>:<grid>[/<family>]` names a reranker grid of a run
+   (`mars-rec evaluate --reranker-grid`). Each family is matched separately (`identity` excluded),
+   or only the family given.
+2. `--match` reads the target's value of each metric on `--select-on` (val). `target` stands for that
+   value; a number can be given instead. Several clauses are comma-separated.
+3. Per family, the configuration with the best `--objective` among those meeting every clause on
+   validation is chosen. Ties keep the configuration listed first in the grid.
+4. The chosen configuration (A) and the target (B) are tested on test with the paired test above.
+   The output shows the matched metric's validation and test values on both sides, so you can see
+   whether the match held on test. A family without a feasible configuration is reported as
+   `infeasible`.
+5. With `--group-seeds`, one configuration is chosen per seed and the test is pooled over the seeds.
+
+**Where the target's validation value comes from.** The grid's validation metrics are computed on
+`sample_size_eval` validation queries. A run's kept-epoch metrics use `val_ranking_sample_size`
+queries instead, and with a small margin the difference between the two samples can decide which
+configurations pass. The target's value is therefore read, in order, from:
+
+- the target's own grid configuration (when `--target` is `<run>:<grid>/<config>`);
+- the `identity` row of the target's grid with the same name as the baseline's, which uses the same
+  protocol and queries;
+- `eval/val`;
+- the kept epoch's `val_<m>`.
+
+The output names the source and warns when it is not a grid. To match on the same queries, run
+`mars-rec evaluate --task-id <RUN> --reranker-grid grid.toml --name rerank-grid` on the target as
+well: any grid, even one with only `identity`.
+
 ## ROC-AUC
 
 With `ranking_metrics=True` the test rows (positives and negatives) are also scored for ROC-AUC by
