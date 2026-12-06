@@ -402,6 +402,27 @@ mars-rec results --budget 'exposure_tv@10<=0.1,0.05' --objective ndcg@10:max --i
   runs' come from the kept epoch (`val_ranking_sample_size` queries). Both use the same protocol,
   but the query samples can differ, and the report says so.
 
+**A leaderboard of methods.** To ask "what is the best FairCo, on any base model?", group the grid
+configurations by family alone with `--grid-group family`:
+
+```bash
+mars-rec results --budget 'exposure_tv@10<=0.1' --objective ndcg@10:max \
+    --include-rerank-grids --grid-group family --family-map 'fairco_mix.*=FairCo (mix),mmr.*=MMR'
+```
+
+- Every configuration of family `fair` is a candidate of the group `fair`, whatever its base run.
+  Run rows (the model's own score) keep their `--group-by` group.
+- `--family-map 'regex=label,...'` renames groups (grid families or run groups): the first pattern
+  that matches the **whole** name wins, and groups that get the same label are selected together.
+  A pattern that matches no group is reported. Patterns cannot contain `,`; the label follows the
+  last `=`.
+- `Chosen runs` ranks the feasible groups of each budget by their test objective and names the
+  chosen candidate's base run and configuration (`(model score)` for a run row). The choice itself
+  is made on `--select-on`.
+- A group with more candidates (the same family on 2–3 bases) picks the best of more validation
+  values, which makes its validation value more optimistic. The test values of the chosen
+  candidates stay unbiased.
+
 To test a trained run against a grid configuration of another run on the same test queries, use
 `mars-rec compare --units`:
 
