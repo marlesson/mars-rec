@@ -235,6 +235,36 @@ the same queries is far more sensitive than comparing seed means (`results --gro
 these models on this test split; it does not cover the variance between training seeds. To cover
 that, compare several seeds of each configuration.
 
+### Pooling seeds
+
+With several seeds per configuration, one test per seed pair splits a small, consistent effect into
+several underpowered tests ("significant in 2 of 5 seeds"). Pool them into one test instead:
+
+```bash
+# explicit groups: one unit per seed, ';'-joined, paired by position
+mars-rec compare --units "<A42>;<A7>;<A13>,<B42>;<B7>;<B13>" --metric hit_rate@1
+# every finished seed of each run's configuration, paired by seed
+mars-rec compare --task-ids <A42>,<B42> --group-seeds --metric hit_rate@1
+mars-rec compare --units "run:a.toml:grid/fairco__lam=0.1,run:b.toml" --group-seeds
+```
+
+1. Each seed pair is aligned as above (same queries within the pair; `--intersect` applies per pair).
+   Different seeds may evaluate different queries.
+2. In each pair, the units are users (or queries with `--by query`). A unit's values are averaged
+   over the seeds that evaluate it, so its mean `B - A` is the mean of its per-seed differences.
+3. One paired test (the same bootstrap or permutation) runs on these pooled values. `--holm` counts
+   one test per pooled pair and metric.
+
+`--group-seeds` expands a run to the finished runs with the same configuration (the key of
+`results --group-seeds`: parameters equal up to `seed`). A seed that only one side has is dropped
+with a warning. In a `;` group, the i-th units of the groups are paired; a warning names positions
+whose `seed` differs. The output adds the per-seed mean differences (`per seed B - A`, and
+`per_seed_difference` / `n_seeds` in `--json`).
+
+The interval covers the sampling of users **for this set of seeds**. It does not measure how much
+the difference would move with other training seeds. Read the per-seed differences next to it:
+a pooled p below 0.05 with seeds of both signs is a weaker claim than five positive seeds.
+
 ## ROC-AUC
 
 With `ranking_metrics=True` the test rows (positives and negatives) are also scored for ROC-AUC by

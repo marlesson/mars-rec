@@ -1320,14 +1320,7 @@ def _load_per_query(task_id: str, eval_name: str, grid_config: Optional[Tuple[st
 
     from mars_rec.utils.files import get_eval_dir, get_per_query_path
 
-    from mars_rec.run_config import is_run_spec
-
-    if is_run_spec(task_id):
-        task_dir = _resolve_run_spec(task_id).task_dir
-    else:
-        task_dir = task_id if os.path.isdir(task_id) else os.path.join(_get_results_dir(), task_id)
-    if not os.path.isdir(task_dir):
-        raise click.UsageError(f"run {task_id!r} not found under {_get_results_dir()}")
+    task_dir = _run_dir(task_id)
     eval_dir = get_eval_dir(task_dir, eval_name)
     if grid_config is not None:
         eval_dir = os.path.join(eval_dir, "rerank", *grid_config)
@@ -1389,7 +1382,8 @@ def _align_per_query(frames: dict, intersect: bool):
     default=None,
     help="Instead of --task-ids: comma-separated runs and / or reranker-grid configurations of any run, "
     "'<run>' (eval --eval) or '<run>:<grid>/<config>' (on --grid-split), compared pairwise; "
-    "<run> is a task id or a 'run:<file>[?seed=N]' reference.",
+    "<run> is a task id or a 'run:<file>[?seed=N]' reference. A ';'-joined group of units "
+    "(one per seed, paired by position) is pooled into one test.",
 )
 @click.option(
     "--metric",
@@ -1431,6 +1425,13 @@ def _align_per_query(frames: dict, intersect: bool):
 )
 @click.option("--configs", default=None, help="With --grid: comma-separated configuration names (two or more).")
 @click.option(
+    "--group-seeds",
+    is_flag=True,
+    default=False,
+    help="Pool seeds: every run expands to the finished runs of its configuration (all seeds), "
+    "paired by seed, and one pooled test is run per pair.",
+)
+@click.option(
     "--grid-split",
     type=click.Choice(["val", "test"]),
     default="test",
@@ -1453,6 +1454,7 @@ def compare(
     grid_name,
     configs,
     grid_split,
+    group_seeds,
 ):
     """Paired significance tests between runs evaluated on the same test queries.
 
@@ -1472,19 +1474,45 @@ def compare(
 
     Every run can be named by its task id or by a ``run:<file>[?param=value&...]``
     reference to a finished run (e.g. ``run:configs/a.toml?seed=7:grid/mmr``).
+
+    Seeds can be pooled: a unit of ``--units`` may be a ``;``-joined group of
+    units, one per seed (``"a42;a7,b42;b7"``, the i-th of each group paired
+    together), and ``--group-seeds`` expands every run to all finished runs of its
+    configuration, paired by ``seed``. Each seed pair is aligned as above; a user's
+    (or query's) values are averaged over the seeds that evaluate it, and one paired
+    test runs on these means, so a small effect with the same sign in every seed is
+    not split into several underpowered tests. The interval covers the sampling of
+    users for this set of seeds, not the variation between training seeds.
     """
     if (task_ids is None) == (units is None):
         raise click.UsageError("give either --task-ids or --units")
-    if units is not None:
+    if units is not None or group_seeds:
         if grid_name is not None or configs is not None:
             raise click.UsageError(
                 "--units names grid configurations itself ('<task_id>:<grid>/<config>'): drop --grid"
+                if units is not None
+                else "--group-seeds does not apply to --grid: use --units '<run>:<grid>/<config>' --group-seeds"
             )
-        ids = [u.strip() for u in units.split(",") if u.strip()]
+        hint = "--units" if units is not None else "--task-ids"
+        if units is not None:
+            groups = [[e.strip() for e in u.split(";") if e.strip()] for u in units.split(",") if u.strip()]
+        else:
+            groups = [[t.strip()] for t in task_ids.split(",") if t.strip()]
+        ids = [";".join(g) for g in groups]
         if len(ids) < 2 or len(set(ids)) != len(ids):
-            raise click.BadParameter("give two or more distinct units", param_hint="--units")
-        frames = {u: _load_unit(u, eval_name, grid_split) for u in ids}
-        aligned = _align_per_query(frames, intersect)
+            raise click.BadParameter(f"give two or more distinct {'units' if units else 'task ids'}", param_hint=hint)
+        if group_seeds:
+            if any(len(g) > 1 for g in groups):
+                raise click.BadParameter(
+                    "--group-seeds finds the seeds itself: give one unit per side", param_hint=hint
+                )
+            groups = _seed_groups([g[0] for g in groups])
+        else:
+            _check_group_seeds(groups)
+        aligned = [
+            _align_per_query({ids[i]: _load_unit(g[s], eval_name, grid_split) for i, g in enumerate(groups)}, intersect)
+            for s in range(len(groups[0]))
+        ]
         return _compare_aligned(aligned, ids, metrics, test_name, n_resamples, level, seed, by, holm, as_json)
     ids = [t.strip() for t in task_ids.split(",") if t.strip()]
     if grid_name is not None:
@@ -1502,7 +1530,87 @@ def compare(
             raise click.BadParameter("give two or more distinct task ids", param_hint="--task-ids")
         frames = {t: _load_per_query(t, eval_name) for t in ids}
     aligned = _align_per_query(frames, intersect)
-    return _compare_aligned(aligned, ids, metrics, test_name, n_resamples, level, seed, by, holm, as_json)
+    return _compare_aligned([aligned], ids, metrics, test_name, n_resamples, level, seed, by, holm, as_json)
+
+
+def _run_dir(task_id: str) -> str:
+    """Directory of a run named by a task id, a run directory or a ``run:`` reference."""
+    from mars_rec.run_config import is_run_spec
+
+    if is_run_spec(task_id):
+        return _resolve_run_spec(task_id).task_dir
+    task_dir = task_id if os.path.isdir(task_id) else os.path.join(_get_results_dir(), task_id)
+    if not os.path.isdir(task_dir):
+        raise click.UsageError(f"run {task_id!r} not found under {_get_results_dir()}")
+    return task_dir
+
+
+def _unit_seed(unit: str):
+    """The training ``seed`` of a compare unit's run (``None`` when its params.json lacks one)."""
+    from mars_rec.utils.files import get_params
+
+    try:
+        return get_params(_run_dir(_split_unit(unit)[0])).get("seed")
+    except (OSError, ValueError):
+        return None
+
+
+def _check_group_seeds(groups) -> None:
+    """``;``-joined groups: same length, and warn when the i-th units of the groups have different seeds."""
+    lengths = {len(g) for g in groups}
+    if len(lengths) > 1:
+        raise click.BadParameter(
+            f"the ';'-joined groups have different lengths ({', '.join(str(len(g)) for g in groups)}): "
+            "give one unit per seed on every side, in the same seed order",
+            param_hint="--units",
+        )
+    if len(groups[0]) < 2:
+        return
+    for position in range(len(groups[0])):
+        seeds = [_unit_seed(g[position]) for g in groups]
+        if len(set(seeds)) > 1:
+            click.echo(
+                f"Warning: position {position + 1} pairs runs with different seeds ({seeds}); "
+                "list the units of every group in the same seed order",
+                err=True,
+            )
+
+
+def _seed_groups(units) -> list:
+    """``--group-seeds``: every unit → its runs of every seed (same ``configuration_key``), paired by seed.
+
+    Seeds missing on one side are dropped with a warning.
+    """
+    from mars_rec.run_config import configuration_key
+    from mars_rec.utils.files import get_params, is_complete_run
+
+    results = _get_results_dir()
+    by_key: dict = {}
+    for name in sorted(os.listdir(results)) if os.path.isdir(results) else []:
+        task_dir = os.path.join(results, name)
+        try:
+            if not is_complete_run(task_dir):
+                continue
+            params = get_params(task_dir)
+        except (OSError, ValueError):
+            continue
+        by_key.setdefault(configuration_key(params), {}).setdefault(params.get("seed"), name)
+    expanded = []
+    for unit in units:
+        run, grid_config = _split_unit(unit)
+        key = configuration_key(get_params(_run_dir(run)))
+        suffix = f":{grid_config}" if grid_config else ""
+        expanded.append({s: f"{name}{suffix}" for s, name in by_key.get(key, {}).items()})
+    common = set.intersection(*(set(e) for e in expanded))
+    for unit, runs in zip(units, expanded):
+        dropped = sorted(set(runs) - common, key=str)
+        if dropped:
+            click.echo(f"Warning: {unit}: seed(s) {dropped} have no counterpart on every side; dropped", err=True)
+    if not common:
+        raise click.UsageError(f"no seed is shared by every side ({[sorted(e, key=str) for e in expanded]})")
+    seeds = sorted(common, key=str)
+    click.echo(f"Pooling {len(seeds)} seed(s): {', '.join(map(str, seeds))}", err=True)
+    return [[runs[s] for s in seeds] for runs in expanded]
 
 
 def _split_unit(unit: str) -> Tuple[str, Optional[str]]:
@@ -1535,45 +1643,91 @@ def _load_unit(unit: str, eval_name: str, grid_split: str):
     return _load_per_query(unit, eval_name)
 
 
-def _compare_aligned(aligned, ids, metrics, test_name, n_resamples, level, seed, by, holm, as_json):
-    """The paired tests of ``compare`` on per-query frames aligned by :func:`_align_per_query`."""
+def _pooled_values(aligned_by_seed, a, b, metric, by):
+    """Paired values of ``a`` and ``b`` pooled over seed pairs, and the per-seed mean differences.
+
+    In each seed pair the units are users (queries averaged per user) or queries;
+    a unit's values are then averaged over the seeds that evaluate it, so the
+    mean of ``b - a`` is the mean of its per-seed differences. With one seed this
+    is the plain per-user (per-query) vector.
+    """
+    import pandas as pd
+
+    from mars_rec.stats import per_user_means
+
+    parts, per_seed = [], []
+    for aligned in aligned_by_seed:
+        index = aligned[a].index
+        va = aligned[a][metric].to_numpy(dtype=float)
+        vb = aligned[b][metric].to_numpy(dtype=float)
+        if by == "user":
+            users = index.get_level_values("user").to_numpy()
+            keys, va = per_user_means(va, users)
+            _, vb = per_user_means(vb, users)
+            index = pd.Index(keys, name="user")
+        per_seed.append(float(vb.mean() - va.mean()))
+        parts.append(pd.DataFrame({"a": va, "b": vb}, index=index))
+    frame = pd.concat(parts)
+    if len(parts) > 1:
+        frame = frame.groupby(level=list(range(frame.index.nlevels)), sort=True).mean()
+    return frame["a"].to_numpy(), frame["b"].to_numpy(), per_seed
+
+
+def _compare_aligned(aligned_by_seed, ids, metrics, test_name, n_resamples, level, seed, by, holm, as_json):
+    """The paired tests of ``compare`` on per-query frames aligned by :func:`_align_per_query`.
+
+    ``aligned_by_seed`` holds one aligned mapping per seed pair; with several, each
+    pair of units gets one test on the values pooled by :func:`_pooled_values`.
+    """
     import itertools
 
     import pandas as pd
 
-    from mars_rec.stats import PAIRED_TESTS, holm as holm_adjust, per_user_means
+    from mars_rec.stats import PAIRED_TESTS, holm as holm_adjust
 
-    reference = aligned[ids[0]]
+    reference = aligned_by_seed[0][ids[0]]
     for metric in metrics:
         if metric not in reference.columns:
             available = [c for c in reference.columns if "@" in c]
             raise click.BadParameter(
                 f"{metric!r} is not in per_query.parquet; available: {available}", param_hint="--metric"
             )
-    users = reference.index.get_level_values("user").to_numpy()
-
-    def units(task_id, metric):
-        values = aligned[task_id][metric].to_numpy(dtype=float)
-        return per_user_means(values, users)[1] if by == "user" else values
+    n_seeds = len(aligned_by_seed)
+    n_queries = [len(aligned[ids[0]]) for aligned in aligned_by_seed]
 
     test = PAIRED_TESTS[test_name]
     rows = []
     for metric in metrics:
         for a, b in itertools.combinations(ids, 2):
-            result = test(units(a, metric), units(b, metric), n_resamples=n_resamples, level=level, seed=seed)
-            rows.append({"metric": metric, "a": a, "b": b, **result.to_dict()})
+            va, vb, per_seed = _pooled_values(aligned_by_seed, a, b, metric, by)
+            result = test(va, vb, n_resamples=n_resamples, level=level, seed=seed)
+            row = {"metric": metric, "a": a, "b": b, **result.to_dict()}
+            if n_seeds > 1:
+                row.update(n_seeds=n_seeds, per_seed_difference=per_seed)
+            rows.append(row)
     table = pd.DataFrame(rows)
     if holm:
         table["p_holm"] = holm_adjust(table["p_value"].to_numpy())
 
     if as_json:
         records = table.to_dict("records")
-        click.echo(json.dumps({"by": by, "n_queries": len(reference), "results": records}, indent=2))
+        out = {"by": by, "n_queries": n_queries[0] if n_seeds == 1 else n_queries, "results": records}
+        if n_seeds > 1:
+            out["n_seeds"] = n_seeds
+        click.echo(json.dumps(out, indent=2))
         return
-    click.echo(
-        f"{len(reference)} queries, {len(set(users))} users; paired by {by} "
-        f"({test_name}, {n_resamples} resamples, seed {seed}); difference = B - A"
-    )
+    users = reference.index.get_level_values("user").to_numpy()
+    if n_seeds == 1:
+        click.echo(
+            f"{n_queries[0]} queries, {len(set(users))} users; paired by {by} "
+            f"({test_name}, {n_resamples} resamples, seed {seed}); difference = B - A"
+        )
+    else:
+        click.echo(
+            f"{n_seeds} seed pairs ({', '.join(map(str, n_queries))} queries), pooled: values averaged per {by} "
+            f"over the seeds, then paired by {by} ({test_name}, {n_resamples} resamples, seed {seed}); "
+            "difference = B - A"
+        )
     pct = int(round(level * 100))
     prefix = os.path.commonprefix(ids)  # task ids share "<TaskFamily>____<batch>____": show the hashes
 
@@ -1595,6 +1749,8 @@ def _compare_aligned(aligned, ids, metrics, test_name, n_resamples, level, seed,
     )
     if holm:
         shown["p (Holm)"] = table["p_holm"].map("{:.4g}".format)
+    if n_seeds > 1:
+        shown["per seed B - A"] = table["per_seed_difference"].map(lambda d: " ".join(f"{v:+.4f}" for v in d))
     click.echo(shown.to_string(index=False))
 
 
