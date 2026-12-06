@@ -807,6 +807,20 @@ def list_runs(project, limit):
     "(eval/<name>/rerank/summary.csv, `evaluate --reranker-grid`) becomes a candidate, grouped as "
     "'<run group>/<grid family>'. Optionally a grid name (default: every grid).",
 )
+@click.option(
+    "--grid-group",
+    type=click.Choice(["run", "family"]),
+    default="run",
+    show_default=True,
+    help="With --include-rerank-grids: group a grid configuration by '<run group>/<family>' (run) or by its "
+    "family alone (family: one selection per method over every base run). Run rows keep their --group-by group.",
+)
+@click.option(
+    "--family-map",
+    default=None,
+    help="With --budget / --pareto: rename groups, 'regex=label,...' (first full match wins), e.g. "
+    "'fairco_mix.*=FairCo (mix)'; groups mapped to one label are selected together.",
+)
 def results(
     project,
     metric,
@@ -822,6 +836,8 @@ def results(
     plot_path,
     sweep_name,
     rerank_grids,
+    grid_group,
+    family_map,
 ):
     """Compare results across training runs.
 
@@ -860,12 +876,16 @@ def results(
                 plot_path=plot_path,
                 limit=limit,
                 rerank_grids=rerank_grids,
+                grid_group=grid_group,
+                family_map=family_map,
             )
         except ValueError as exc:
             raise click.UsageError(str(exc)) from exc
         return
-    if plot_path or group_by or rerank_grids:
-        raise click.UsageError("--plot / --group-by / --include-rerank-grids need --pareto or --budget.")
+    if plot_path or group_by or rerank_grids or family_map or grid_group != "run":
+        raise click.UsageError(
+            "--plot / --group-by / --include-rerank-grids / --grid-group / --family-map need --pareto or --budget."
+        )
 
     if not runs:
         click.echo("No training runs found.")
@@ -985,11 +1005,12 @@ def _rerank_grid_summaries(run_dir: str, name: str):
     return out
 
 
-def _tradeoff_frame(runs, metrics, group_by, group_seeds, rerank_grids=None):
+def _tradeoff_frame(runs, metrics, group_by, group_seeds, rerank_grids=None, grid_group="run"):
     """One row per run (or per configuration with ``group_seeds``): ``val:<m>`` / ``test:<m>`` columns.
 
     With ``rerank_grids``, the runs' reranker-grid configurations are added as rows
-    (:func:`mars_rec.tradeoff.grid_rows`).
+    (:func:`mars_rec.tradeoff.grid_rows`), grouped by ``<run group>/<family>``, or
+    by family alone with ``grid_group="family"``.
     """
     import pandas as pd
 
@@ -1010,12 +1031,24 @@ def _tradeoff_frame(runs, metrics, group_by, group_seeds, rerank_grids=None):
                 "group": _run_group(p, group_by),
                 "_config": configuration_key(p) if group_seeds else run["task_id"],
                 "source": "run",
+                "base": run["task_id"],
+                "config": "(model score)",
                 **split_metrics(run["best_metrics"], run.get("val_eval"), metrics),
             }
         )
         if rerank_grids:
             for grid, summary in _rerank_grid_summaries(run["path"], rerank_grids):
-                rows.extend(grid_rows(summary, metrics, run["task_id"], rows[-1]["group"], rows[-1]["_config"], grid))
+                rows.extend(
+                    grid_rows(
+                        summary,
+                        metrics,
+                        run["task_id"],
+                        rows[-1]["group"],
+                        rows[-1]["_config"],
+                        grid,
+                        group_by_family=grid_group == "family",
+                    )
+                )
     frame = pd.DataFrame(rows)
     if group_seeds and len(frame):
         frame = aggregate_seeds(frame, "_config")
@@ -1035,26 +1068,61 @@ def _cell(row, col):
 
 
 def _tradeoff_report(
-    runs, pareto, budget, objective, select_on, group_by, group_seeds, plot_path, limit, rerank_grids=None
+    runs,
+    pareto,
+    budget,
+    objective,
+    select_on,
+    group_by,
+    group_seeds,
+    plot_path,
+    limit,
+    rerank_grids=None,
+    grid_group="run",
+    family_map=None,
 ):
     """``mars-rec results --pareto / --budget``."""
     import pandas as pd
 
     with pd.option_context("display.max_colwidth", None, "display.width", None, "display.max_columns", None):
         _tradeoff_report_body(
-            runs, pareto, budget, objective, select_on, group_by, group_seeds, plot_path, limit, rerank_grids
+            runs,
+            pareto,
+            budget,
+            objective,
+            select_on,
+            group_by,
+            group_seeds,
+            plot_path,
+            limit,
+            rerank_grids,
+            grid_group,
+            family_map,
         )
 
 
 def _tradeoff_report_body(
-    runs, pareto, budget, objective, select_on, group_by, group_seeds, plot_path, limit, rerank_grids=None
+    runs,
+    pareto,
+    budget,
+    objective,
+    select_on,
+    group_by,
+    group_seeds,
+    plot_path,
+    limit,
+    rerank_grids=None,
+    grid_group="run",
+    family_map=None,
 ):
     import pandas as pd
 
     from mars_rec.tradeoff import (
         budget_selection,
         column,
+        map_groups,
         pareto_front,
+        parse_family_map,
         parse_budget,
         parse_objective,
         parse_objectives,
@@ -1064,13 +1132,20 @@ def _tradeoff_report_body(
         raise ValueError("--pareto and --budget are separate reports: pass one of them.")
     if plot_path and not pareto:
         raise ValueError("--plot draws the Pareto front: it needs --pareto.")
+    if grid_group != "run" and not rerank_grids:
+        raise ValueError("--grid-group groups reranker-grid configurations: it needs --include-rerank-grids.")
+    mapping = parse_family_map(family_map)
     objectives = parse_objectives(pareto) if pareto else [parse_objective(objective)]
     budget_spec = parse_budget(budget) if budget else None
     metrics = [m for m, _ in objectives] + ([budget_spec.metric] if budget_spec else [])
     if not runs:
         click.echo("No training runs found.")
         return
-    frame = _tradeoff_frame(runs, list(dict.fromkeys(metrics)), group_by, group_seeds, rerank_grids)
+    frame = _tradeoff_frame(runs, list(dict.fromkeys(metrics)), group_by, group_seeds, rerank_grids, grid_group)
+    if mapping and len(frame):
+        frame["group"], unmatched = map_groups(frame["group"], mapping)
+        for pattern in unmatched:
+            click.echo(f"Warning: --family-map pattern {pattern!r} matches no group", err=True)
     if rerank_grids:
         n_grid = int((frame["source"] == "grid").sum())
         if not n_grid:
@@ -1083,6 +1158,11 @@ def _tradeoff_report_body(
             "validation evaluation (sample_size_eval queries), the runs' from the kept epoch "
             "(val_ranking_sample_size queries).\n"
         )
+        if grid_group == "family":
+            click.echo(
+                "Grid configurations grouped by family across base runs: each group chooses among more "
+                "candidates, so its validation value is more optimistic; the test values are unbiased.\n"
+            )
     other = "test"  # the chosen runs are always reported on test
     if select_on == "test":
         click.echo("WARNING: selecting on the test split; the reported test numbers are optimistic.\n")
@@ -1135,10 +1215,19 @@ def _tradeoff_report_body(
         f"cells: {other} {metric} ({other} {con}). — = no run meets the budget on {select_on}."
     )
     click.echo(wide.to_string())
-    chosen = table[table["feasible"]][["group", "budget", "task_id"]]
+    chosen = table[table["feasible"]].copy()
     if len(chosen):
-        click.echo("\nChosen runs:")
-        click.echo(chosen.to_string(index=False))
+        test_obj = column(other, metric)
+        order = {b: i for i, b in enumerate(budget_spec.label(b) for b in budget_spec.bounds)}
+        chosen["rank"] = chosen.groupby("budget")[test_obj].rank(ascending=mode == "min", method="min").astype(int)
+        chosen = chosen.sort_values(
+            ["budget", "rank", "group"], key=lambda c: c.map(order) if c.name == "budget" else c
+        )
+        chosen[f"{metric} ({other})"] = [_cell(r, test_obj) for _, r in chosen.iterrows()]
+        cols = ["budget", "rank", "group", f"{metric} ({other})", "task_id"]
+        cols += [c for c in ("base", "config") if c in chosen.columns]
+        click.echo(f"\nChosen runs: chosen on {select_on}, ranked by {other} {metric} among the feasible groups")
+        click.echo(chosen[cols].to_string(index=False))
 
 
 class _MeanStd(float):

@@ -380,3 +380,87 @@ def test_compare_a_run_with_a_grid_configuration_of_another_run(tmp_path, monkey
     ):
         bad = CliRunner().invoke(cli_mod.cli, ["compare", *args])
         assert bad.exit_code != 0 and message in bad.output, (args, bad.output)
+
+
+# ---------------------------------------------------------------------------
+# Method leaderboard: grid configurations grouped by family across base runs (issue #96)
+# ---------------------------------------------------------------------------
+
+MMR_GRID = [
+    ("identity", "identity", (0.31, 0.20), (0.27, 0.08)),
+    ("fair__strength=3", "fair", (0.305, 0.05), (0.25, 0.06)),
+]
+
+
+class TestGridFamilyGroups:
+    @pytest.fixture
+    def grids(self, results_dir):
+        _write_grid(results_dir / "Base", "g", GRID)
+        _write_grid(results_dir / "Mmr", "g", MMR_GRID)
+        return results_dir
+
+    def _chosen(self, res):
+        assert res.exit_code == 0, res.output
+        return res.output.split("Chosen runs:")[1]
+
+    def test_one_group_per_family_across_bases(self, grids):
+        res = _results("--budget", "exposure_tv@10<=0.1", "--include-rerank-grids", "--grid-group", "family")
+        table = res.output.split("Chosen runs:")[0]
+        line = next(line for line in table.splitlines() if line.startswith("fair "))
+        # val tv <= 0.1: Base strength=3 (val 0.30) vs Mmr strength=3 (val 0.305) -> Mmr's, test 0.25 (tv 0.06)
+        assert "0.2500 (exposure_tv@10 0.0600)" in line
+        assert not any(line.startswith(("Base/fair", "MMR/fair")) for line in table.splitlines())
+        assert "more optimistic" in res.output
+        chosen = self._chosen(res)
+        row = next(line for line in chosen.splitlines() if " fair " in line)
+        assert "Mmr/g/fair__strength=3" in row and "g/fair__strength=3" in row
+        # run rows (the model's own score) keep their run groups, identity rows stay out
+        assert any(line.split()[2:3] == ["Fair"] for line in chosen.splitlines())
+        assert "identity" not in res.output
+
+    def test_rank_by_test_objective(self, grids):
+        chosen = self._chosen(
+            _results("--budget", "exposure_tv@10<=0.1", "--include-rerank-grids", "--grid-group", "family")
+        )
+        rows = [line.split() for line in chosen.splitlines()[2:] if line.strip()]
+        # feasible groups (MMR's val tv is 0.20): Fair (Fair1, test 0.29), fair (Mmr grid, test 0.25)
+        assert [(r[1], r[2]) for r in rows] == [("1", "Fair"), ("2", "fair")]
+
+    def test_family_map_merges_groups(self, grids):
+        res = _results(
+            "--budget",
+            "exposure_tv@10<=0.1",
+            "--include-rerank-grids",
+            "--grid-group",
+            "family",
+            "--family-map",
+            "fair|Fair=Fairness,nope.*=X",
+        )
+        chosen = self._chosen(res)
+        assert "pattern 'nope.*' matches no group" in res.stderr
+        (row,) = [line for line in chosen.splitlines() if "Fairness" in line]
+        assert "Mmr/g/fair__strength=3" in row  # best val among the Fair runs and the fair grid rows
+
+    def test_default_grouping_unchanged(self, grids):
+        res = _results("--budget", "exposure_tv@10<=0.1", "--include-rerank-grids")
+        table = res.output.split("Chosen runs:")[0]
+        assert any(line.startswith("Base/fair") for line in table.splitlines())
+        assert any(line.startswith("MMR/fair") for line in table.splitlines())
+
+    def test_errors(self, grids):
+        res = _results("--budget", "exposure_tv@10<=0.1", "--grid-group", "family")
+        assert res.exit_code != 0 and "needs --include-rerank-grids" in res.output
+        res = _results("--budget", "exposure_tv@10<=0.1", "--family-map", "nolabel")
+        assert res.exit_code != 0 and "'<regex>=<label>'" in res.output
+        assert _results("--grid-group", "family").exit_code != 0
+
+
+def test_parse_family_map_and_map_groups():
+    from mars_rec.tradeoff import map_groups, parse_family_map
+
+    mapping = parse_family_map("fair__lam=.*=Lam, fair.*=Fair ,x=Y")
+    assert [(p.pattern, label) for p, label in mapping] == [("fair__lam=.*", "Lam"), ("fair.*", "Fair"), ("x", "Y")]
+    renamed, unmatched = map_groups(pd.Series(["fair__lam=1", "fairco", "other"]), mapping)
+    assert renamed.tolist() == ["Lam", "Fair", "other"] and unmatched == ["x"]
+    with pytest.raises(ValueError, match="unterminated"):
+        parse_family_map("(=x")
