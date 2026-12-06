@@ -92,6 +92,43 @@ def parse_budget(text: str) -> Budget:
     return Budget(match.group(1), match.group(2), bounds)
 
 
+def parse_family_map(text: Optional[str]) -> List[Tuple["re.Pattern[str]", str]]:
+    """``"fairco_mix.*=FairCo (mix),mmr.*=MMR"`` → ``[(pattern, label), ...]`` in the given order.
+
+    Each pattern must match a whole group name (:func:`re.fullmatch`). The label
+    is after the **last** ``=``, so patterns may hold ``=``; they cannot hold ``,``.
+
+    :raises ValueError: an entry without ``=``, an empty label or an invalid regex.
+    """
+    mapping = []
+    for entry in (text or "").split(","):
+        if not entry.strip():
+            continue
+        pattern, sep, label = entry.rpartition("=")
+        if not sep or not pattern.strip() or not label.strip():
+            raise ValueError(f"family map entry {entry!r} must be '<regex>=<label>'")
+        try:
+            mapping.append((re.compile(pattern.strip()), label.strip()))
+        except re.error as exc:
+            raise ValueError(f"family map entry {entry!r}: {exc}") from exc
+    return mapping
+
+
+def map_groups(groups: pd.Series, mapping: Sequence[Tuple["re.Pattern[str]", str]]) -> Tuple[pd.Series, List[str]]:
+    """Rename every group the first matching pattern of ``mapping`` covers; also the patterns that matched none."""
+    used = set()
+
+    def rename(group: Any) -> Any:
+        for i, (pattern, label) in enumerate(mapping):
+            if pattern.fullmatch(str(group)):
+                used.add(i)
+                return label
+        return group
+
+    renamed = groups.map(rename)
+    return renamed, [pattern.pattern for i, (pattern, _) in enumerate(mapping) if i not in used]
+
+
 def split_metrics(
     best_metrics: Mapping[str, Any], val_eval: Optional[Mapping[str, Any]], metrics: Sequence[str]
 ) -> Dict[str, float]:
@@ -130,6 +167,7 @@ def grid_rows(
     run_config: str,
     grid_name: str,
     include_identity: bool = False,
+    group_by_family: bool = False,
 ) -> List[Dict[str, Any]]:
     """Candidate rows of a reranker grid (``eval/<grid>/rerank/summary.csv``) of one run.
 
@@ -139,7 +177,10 @@ def grid_rows(
     own) and ``_config`` = the run's configuration key plus the grid and
     configuration names (so ``aggregate_seeds`` merges the same configuration
     of runs that differ only in ``seed``). The ``identity`` configuration is the
-    run itself and is left out unless ``include_identity``.
+    run itself and is left out unless ``include_identity``. With
+    ``group_by_family`` the group is the family alone, so the same family on
+    several base runs is one group (a method leaderboard). ``base`` and
+    ``config`` name the base run and ``<grid>/<config>``.
     """
     rows: List[Dict[str, Any]] = []
     for (config, family), part in summary.groupby(["config", "family"], sort=False):
@@ -147,9 +188,11 @@ def grid_rows(
             continue
         row: Dict[str, Any] = {
             "task_id": f"{run_task_id}/{grid_name}/{config}",
-            "group": f"{run_group}/{family}",
+            "group": str(family) if group_by_family else f"{run_group}/{family}",
             "_config": f"{run_config}|{grid_name}|{config}",
             "source": "grid",
+            "base": run_task_id,
+            "config": f"{grid_name}/{config}",
         }
         for split in SPLITS:
             values = part[part["split"] == split]
@@ -220,6 +263,7 @@ def budget_selection(
     _check_columns(frame, [sel_obj, sel_con])
     value_cols = list(dict.fromkeys(column(s, m) for s in SPLITS for m in (metric, budget.metric)))
     value_cols += [f"{c}_std" for c in value_cols if f"{c}_std" in frame.columns]  # from aggregate_seeds
+    info_cols = [c for c in ("base", "config") if c in frame.columns]
     rows = []
     for group, runs in frame.groupby(group_column, sort=True, dropna=False):
         runs = runs.dropna(subset=[sel_obj, sel_con])
@@ -228,7 +272,15 @@ def budget_selection(
             ok = runs[[constraint.violation(v) == 0.0 for v in runs[sel_con]]]
             row: Dict[str, Any] = {group_column: group, "budget": budget.label(bound), "bound": bound}
             if ok.empty:
-                rows.append({**row, "task_id": None, "feasible": False, **{c: math.nan for c in value_cols}})
+                rows.append(
+                    {
+                        **row,
+                        "task_id": None,
+                        "feasible": False,
+                        **{c: None for c in info_cols},
+                        **{c: math.nan for c in value_cols},
+                    }
+                )
                 continue
             best = ok[sel_obj].idxmax() if mode == "max" else ok[sel_obj].idxmin()
             chosen = ok.loc[best]
@@ -237,6 +289,7 @@ def budget_selection(
                     **row,
                     "task_id": chosen["task_id"],
                     "feasible": True,
+                    **{c: chosen[c] for c in info_cols},
                     **{c: chosen[c] if c in chosen else math.nan for c in value_cols},
                 }
             )
