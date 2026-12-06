@@ -73,6 +73,24 @@ mars-rec task-id --config run.toml --seed 7 --json
 `complete` is `true` once the run has written its `_SUCCESS` marker. The command creates no directory
 and does not start Luigi.
 
+The commands that act on a finished run (`evaluate`, `predict`, `export`, `visualize` and `compare`)
+also accept the run file itself instead of a task id, as `run:<file>[?param=value&...]`:
+
+```bash
+mars-rec run supervised --config configs/rel.toml --seeds 7,13
+mars-rec evaluate --task-id "run:configs/rel.toml?seed=7" --reranker-grid grid.toml
+mars-rec compare --units "run:configs/rel.toml?seed=7:grid/mmr__lam=0.3,run:configs/ffp.toml?seed=7"
+```
+
+- The reference resolves exactly like `mars-rec task-id --config <file>` with the query string as flags
+  (`?seed=7&epochs=3` is `--seed 7 --epochs 3`). The command prints the resolved task id on stderr.
+- The path is relative to the **current directory**.
+- The run must be finished (`_SUCCESS`). Otherwise the command fails with the resolved task id, the
+  missing marker and the `run supervised` command that trains it.
+- In `compare --units`, a `:<grid>/<config>` suffix after the reference names a reranker-grid
+  configuration of that run. Quote the argument: `?` and `&` are special in the shell.
+- References resolve against `SupervisedModelTraining`, like `--task-id` itself.
+
 ### Runs that use another run
 
 A model sometimes needs the output of another run: a teacher for distillation, pretrained
