@@ -388,6 +388,74 @@ def configuration_key(params: Mapping[str, Any], task_cls: Optional[Type[luigi.T
     return json.dumps(p, sort_keys=True, default=str)
 
 
+#: Prefix of a run reference given where a task id is expected (``mars-rec evaluate --task-id run:<file>``).
+RUN_SPEC_PREFIX = "run:"
+_RUN_FILE_EXTENSIONS = (".toml", ".yaml", ".yml", ".json")
+
+
+def is_run_spec(value: Any) -> bool:
+    """Whether ``value`` is a ``run:<file>[?param=value&...]`` reference (not a task id)."""
+    return isinstance(value, str) and value.startswith(RUN_SPEC_PREFIX)
+
+
+def split_run_spec(spec: str) -> Tuple[str, Optional[str]]:
+    """``run:<file>[?query]`` → ``(file, query)``; the file is relative to the current directory."""
+    if not is_run_spec(spec):
+        raise RunConfigError(f"expected 'run:<file>[?param=value&...]', got {spec!r}")
+    path, sep, query = spec[len(RUN_SPEC_PREFIX) :].partition("?")
+    if not path:
+        raise RunConfigError(f"{spec!r}: missing run file")
+    return path, (query if sep else None)
+
+
+def has_run_file_extension(path: str) -> bool:
+    """Whether ``path`` names a run file (``.toml``, ``.yaml``, ``.yml`` or ``.json``)."""
+    return path.lower().endswith(_RUN_FILE_EXTENSIONS)
+
+
+def resolve_run_spec(spec: str, task_cls: Optional[Type[luigi.Task]] = None) -> luigi.Task:
+    """The task a ``run:<file>[?param=value&...]`` reference names.
+
+    Same resolution as a ``${run:...}`` value inside a run file: the file is read
+    and validated (its own references resolved with the pinned seed), the
+    query-string parameters are pinned over it, and the task is built with every
+    parameter explicit (:func:`build_task`). So ``run:a.toml?seed=7`` has the
+    task id of ``mars-rec run supervised --config a.toml --seed 7``.
+
+    :param spec: The reference; the file is relative to the current directory.
+    :param task_cls: Defaults to
+        :class:`~mars_rec.simulation.training.SupervisedModelTraining`.
+    :raises RunConfigError: a missing file, an unknown pinned parameter or an
+        invalid value.
+    """
+    if task_cls is None:
+        from mars_rec.simulation.training import SupervisedModelTraining
+
+        task_cls = SupervisedModelTraining
+    path, query = split_run_spec(spec)
+    if not os.path.isfile(path):
+        raise RunConfigError(f"{spec!r}: run file {path!r} not found (relative to {os.getcwd()})")
+    params = _task_params(task_cls)
+    pins: Dict[str, Any] = {}
+    for name, value in parse_qsl(query or "", keep_blank_values=True):
+        name = name.replace("-", "_")
+        if name not in params:
+            raise RunConfigError(f"{spec!r}: unknown parameter {name!r} pinned")
+        try:
+            pins[name] = params[name].parse(value)
+        except Exception as e:  # noqa: BLE001 — each Parameter raises its own error
+            raise RunConfigError(f"{spec!r}: invalid pinned value {name}={value!r} ({e})") from e
+    raw = {**read_run_config(path), **pins}
+    resolved = resolve_run_references(
+        raw,
+        task_cls,
+        base_dir=os.path.dirname(os.path.abspath(path)),
+        seed=raw.get("seed"),
+        _stack=(os.path.realpath(path),),
+    )
+    return build_task(task_cls, validate_run_config(resolved, task_cls, source=path))
+
+
 def referenced_task_dir(reference: Mapping[str, Any]) -> str:
     """Directory of a referenced run (``OUTPUT_PATH/models/<family>/results/<task_id>``)."""
     from mars_rec.utils import files

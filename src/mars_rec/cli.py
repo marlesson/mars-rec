@@ -207,6 +207,38 @@ def _get_results_dir():
     return os.path.join(OUTPUT_PATH, "models", "SupervisedModelTraining", "results")
 
 
+def _resolve_run_spec(spec: str):
+    """The finished task a ``run:<file>[?param=value&...]`` reference names (``click.UsageError`` otherwise)."""
+    from urllib.parse import parse_qsl
+
+    from mars_rec.run_config import RunConfigError, resolve_run_spec, split_run_spec
+
+    try:
+        task = resolve_run_spec(spec)
+    except RunConfigError as e:
+        raise click.UsageError(str(e)) from e
+    if not task.complete():
+        path, query = split_run_spec(spec)
+        seed = dict(parse_qsl(query or "")).get("seed")
+        train = f"mars-rec run supervised --config {path}" + (f" --seed {seed}" if seed else "")
+        raise click.UsageError(
+            f"{spec} resolves to task {task.task_id}, which has not finished: "
+            f"{os.path.join(task.task_dir, '_SUCCESS')} does not exist. Train it with: {train}"
+        )
+    return task
+
+
+def _task_dir_arg(task_id: str) -> str:
+    """Run directory of a ``--task-id`` value: a task id, or a ``run:<file>[?...]`` reference to a finished run."""
+    from mars_rec.run_config import is_run_spec
+
+    if is_run_spec(task_id):
+        task = _resolve_run_spec(task_id)
+        click.echo(f"{task_id} → {task.task_id}", err=True)
+        return task.task_dir
+    return os.path.join(_get_results_dir(), task_id)
+
+
 def _load_run(run_dir):
     """Load metadata for a single training run."""
     from mars_rec.utils.files import get_history_path, get_metadata_path, get_params_path
@@ -1288,7 +1320,12 @@ def _load_per_query(task_id: str, eval_name: str, grid_config: Optional[Tuple[st
 
     from mars_rec.utils.files import get_eval_dir, get_per_query_path
 
-    task_dir = task_id if os.path.isdir(task_id) else os.path.join(_get_results_dir(), task_id)
+    from mars_rec.run_config import is_run_spec
+
+    if is_run_spec(task_id):
+        task_dir = _resolve_run_spec(task_id).task_dir
+    else:
+        task_dir = task_id if os.path.isdir(task_id) else os.path.join(_get_results_dir(), task_id)
     if not os.path.isdir(task_dir):
         raise click.UsageError(f"run {task_id!r} not found under {_get_results_dir()}")
     eval_dir = get_eval_dir(task_dir, eval_name)
@@ -1344,13 +1381,15 @@ def _align_per_query(frames: dict, intersect: bool):
 @click.option(
     "--task-ids",
     default=None,
-    help="Comma-separated task ids (two or more), compared pairwise. With --grid: the one run whose grid to compare.",
+    help="Comma-separated task ids or 'run:<file>[?seed=N]' references (two or more), compared pairwise. "
+    "With --grid: the one run whose grid to compare.",
 )
 @click.option(
     "--units",
     default=None,
     help="Instead of --task-ids: comma-separated runs and / or reranker-grid configurations of any run, "
-    "'<task_id>' (eval --eval) or '<task_id>:<grid>/<config>' (on --grid-split), compared pairwise.",
+    "'<run>' (eval --eval) or '<run>:<grid>/<config>' (on --grid-split), compared pairwise; "
+    "<run> is a task id or a 'run:<file>[?seed=N]' reference.",
 )
 @click.option(
     "--metric",
@@ -1430,6 +1469,9 @@ def compare(
     ``--grid-split`` queries. With ``--units``, runs and grid configurations of
     different runs can be mixed (``<task_id>`` and ``<task_id>:<grid>/<config>``),
     as long as their query sets match.
+
+    Every run can be named by its task id or by a ``run:<file>[?param=value&...]``
+    reference to a finished run (e.g. ``run:configs/a.toml?seed=7:grid/mmr``).
     """
     if (task_ids is None) == (units is None):
         raise click.UsageError("give either --task-ids or --units")
@@ -1463,10 +1505,29 @@ def compare(
     return _compare_aligned(aligned, ids, metrics, test_name, n_resamples, level, seed, by, holm, as_json)
 
 
-def _load_unit(unit: str, eval_name: str, grid_split: str):
-    """Per-query metrics of a ``compare --units`` unit: ``<task_id>`` or ``<task_id>:<grid>/<config>``."""
+def _split_unit(unit: str) -> Tuple[str, Optional[str]]:
+    """``<run>[:<grid>/<config>]`` → ``(run, "<grid>/<config>" or None)``; ``<run>`` may be a ``run:`` reference.
+
+    A reference's file path may hold ``:`` itself: the suffix is the part after the
+    last ``:`` only when what precedes it (before any ``?query``) is a run file.
+    """
+    from mars_rec.run_config import has_run_file_extension, is_run_spec
+
     run, sep, grid_config = unit.rpartition(":")
-    if sep and "/" in grid_config:
+    if not sep or "/" not in grid_config:
+        return unit, None
+    if is_run_spec(unit) and not has_run_file_extension(run.partition("?")[0]):
+        return unit, None
+    return run, grid_config
+
+
+def _load_unit(unit: str, eval_name: str, grid_split: str):
+    """Per-query metrics of a ``compare --units`` unit: ``<run>`` or ``<run>:<grid>/<config>``.
+
+    ``<run>`` is a task id or a ``run:<file>[?param=value&...]`` reference.
+    """
+    run, grid_config = _split_unit(unit)
+    if grid_config is not None:
         grid, _, config = grid_config.partition("/")
         if not grid or not config:
             raise click.BadParameter(f"unit {unit!r}: expected '<task_id>:<grid>/<config>'", param_hint="--units")
@@ -1540,7 +1601,11 @@ def _compare_aligned(aligned, ids, metrics, test_name, n_resamples, level, seed,
 @cli.command("predict")
 @click.option("--model-dir", required=False, default=None, help="Full path to the model task directory.")
 @click.option(
-    "--task-id", required=False, default=None, help="Task ID (looks up inside the standard results directory)."
+    "--task-id",
+    required=False,
+    default=None,
+    help="Task ID (looks up inside the standard results directory), or a run reference "
+    "'run:<file>[?seed=N&...]' to a finished run.",
 )
 @click.option("--data", required=True, help="Path to input data file (parquet or CSV).")
 @click.option("--output", default="result.json", help="Output file path.")
@@ -1568,7 +1633,7 @@ def predict(
         raise SystemExit(1)
 
     if model_dir is None:
-        model_dir = os.path.join(_get_results_dir(), task_id)
+        model_dir = _task_dir_arg(task_id)
 
     if not os.path.isdir(model_dir):
         click.echo(f"Error: Directory not found: {model_dir}", err=True)
@@ -1593,7 +1658,11 @@ def predict(
 @cli.command("export")
 @click.option("--model-dir", required=False, default=None, help="Full path to the model task directory.")
 @click.option(
-    "--task-id", required=False, default=None, help="Task ID (looks up inside the standard results directory)."
+    "--task-id",
+    required=False,
+    default=None,
+    help="Task ID (looks up inside the standard results directory), or a run reference "
+    "'run:<file>[?seed=N&...]' to a finished run.",
 )
 @click.option(
     "--format",
@@ -1626,7 +1695,7 @@ def export(model_dir, task_id, fmt, output, data, batch_size, device):
         click.echo("Error: Provide either --model-dir or --task-id.", err=True)
         raise SystemExit(1)
     if model_dir is None:
-        model_dir = os.path.join(_get_results_dir(), task_id)
+        model_dir = _task_dir_arg(task_id)
     if not os.path.isdir(model_dir):
         click.echo(f"Error: Directory not found: {model_dir}", err=True)
         raise SystemExit(1)
@@ -1739,7 +1808,11 @@ def _evaluate_reranker_grid(
 @cli.command("evaluate")
 @click.option("--model-dir", required=False, default=None, help="Full path to the model task directory.")
 @click.option(
-    "--task-id", required=False, default=None, help="Task ID (looks up inside the standard results directory)."
+    "--task-id",
+    required=False,
+    default=None,
+    help="Task ID (looks up inside the standard results directory), or a run reference "
+    "'run:<file>[?seed=N&...]' to a finished run.",
 )
 @click.option(
     "--data",
@@ -1882,7 +1955,7 @@ def evaluate_cmd(
         raise SystemExit(1)
 
     if model_dir is None:
-        model_dir = os.path.join(_get_results_dir(), task_id)
+        model_dir = _task_dir_arg(task_id)
 
     if not os.path.isdir(model_dir):
         click.echo(f"Error: Directory not found: {model_dir}", err=True)
@@ -1990,7 +2063,11 @@ def evaluate_cmd(
 @cli.command("visualize")
 @click.option("--model-dir", required=False, default=None, help="Full path to the model task directory.")
 @click.option(
-    "--task-id", required=False, default=None, help="Task ID (looks up inside the standard results directory)."
+    "--task-id",
+    required=False,
+    default=None,
+    help="Task ID (looks up inside the standard results directory), or a run reference "
+    "'run:<file>[?seed=N&...]' to a finished run.",
 )
 @click.option(
     "--mode",
@@ -2028,7 +2105,7 @@ def visualize(model_dir, task_id, mode, output, trace, device):
         raise SystemExit(1)
 
     if model_dir is None:
-        model_dir = os.path.join(_get_results_dir(), task_id)
+        model_dir = _task_dir_arg(task_id)
 
     if not os.path.isdir(model_dir):
         click.echo(f"Error: Directory not found: {model_dir}", err=True)

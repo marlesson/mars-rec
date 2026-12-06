@@ -10,6 +10,11 @@ generated from the Click definitions in `mars_rec/cli.py`.
     The flags override it. `mars-rec task-id` takes the same options and prints the run's task id
     without running it.
 
+!!! note "Run files instead of task ids"
+    `evaluate`, `predict`, `export`, `visualize` and `compare` accept `run:<file>[?seed=N&...]` wherever
+    they take a task id, e.g. `--task-id "run:configs/a.toml?seed=7"`. See
+    [Run files](../guides/training-parameters.md#run-files).
+
 !!! note "Logs go to stderr"
     Log lines (`<time> : INFO : ...`) are written to **stderr**; stdout carries only a command's
     output, so `mars-rec task-id --json | python -m json.tool` works. To keep a training log in a
