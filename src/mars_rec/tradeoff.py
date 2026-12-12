@@ -177,20 +177,27 @@ def grid_rows(
     own) and ``_config`` = the run's configuration key plus the grid and
     configuration names (so ``aggregate_seeds`` merges the same configuration
     of runs that differ only in ``seed``). The ``identity`` configuration is the
-    run itself and is left out unless ``include_identity``. With
+    run itself and is left out unless ``include_identity``; then it belongs to
+    the run's own group (``run_group``, also with ``group_by_family``) with
+    ``source`` ``"identity"``, so it can stand in for the run row. With
     ``group_by_family`` the group is the family alone, so the same family on
     several base runs is one group (a method leaderboard). ``base`` and
     ``config`` name the base run and ``<grid>/<config>``.
     """
     rows: List[Dict[str, Any]] = []
     for (config, family), part in summary.groupby(["config", "family"], sort=False):
-        if config == "identity" and not include_identity:
+        identity = config == "identity"
+        if identity and not include_identity:
             continue
+        if identity:
+            group = run_group
+        else:
+            group = str(family) if group_by_family else f"{run_group}/{family}"
         row: Dict[str, Any] = {
             "task_id": f"{run_task_id}/{grid_name}/{config}",
-            "group": str(family) if group_by_family else f"{run_group}/{family}",
+            "group": group,
             "_config": f"{run_config}|{grid_name}|{config}",
-            "source": "grid",
+            "source": "identity" if identity else "grid",
             "base": run_task_id,
             "config": f"{grid_name}/{config}",
         }

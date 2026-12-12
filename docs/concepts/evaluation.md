@@ -467,7 +467,8 @@ mars-rec results --budget 'exposure_tv@10<=0.1,0.05' --objective ndcg@10:max --i
   (for example `NCF/fair`). Each post-processing family therefore gets its own selection on
   validation, next to the trained groups.
 - Its validation and test values come from the grid's `summary.csv`.
-- The grid's `identity` configuration is the run itself and is not repeated.
+- The grid's `identity` configuration is the run itself and is not repeated, unless
+  `--include-identity` (below).
 - With `--group-seeds`, the same configuration of runs that differ only in `seed` is averaged.
 - The grid's validation metrics are computed on `sample_size_eval` validation queries, while the
   runs' come from the kept epoch (`val_ranking_sample_size` queries). Both use the same protocol,
@@ -493,6 +494,26 @@ mars-rec results --budget 'exposure_tv@10<=0.1' --objective ndcg@10:max \
 - A group with more candidates (the same family on 2–3 bases) picks the best of more validation
   values, which makes its validation value more optimistic. The test values of the chosen
   candidates stay unbiased.
+
+**Ranking a run through its grid's identity row.** With `--include-identity`, a run whose grid has
+an `identity` row (the model's own ranking, no reranker) is a candidate through that row instead
+of its run row:
+
+```bash
+mars-rec results --budget 'exposure_tv@1<=0.2' --objective hit_rate@1:max \
+    --include-rerank-grids --include-identity
+```
+
+- The validation values then come from the same queries as the other grid configurations, so the
+  plain model and the re-rankings are compared on equal terms.
+- The grid's cut-offs count. A run trained with `ranking_ks=[5,10,20]` and evaluated with
+  `mars-rec evaluate --reranker-grid grid.toml --ks 1,5,10 --exposure-k 1` has no `val_hit_rate@1`
+  on its run row and is left out without the flag; its identity row has it.
+- The identity row stays in the run's own group (`<run group>`, also with `--grid-group family`) and
+  shows `<grid>/identity` as its configuration. With several grids, there is one identity row per
+  grid; the run row is dropped as soon as one exists, and the report counts the replaced runs.
+- Runs without a grid keep their run row. With `--group-seeds`, a configuration whose seeds mix
+  the two sources is not merged and the report warns.
 
 To test a trained run against a grid configuration of another run on the same test queries, use
 `mars-rec compare --units`:
