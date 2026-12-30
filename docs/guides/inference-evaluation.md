@@ -187,7 +187,7 @@ mars-rec export --task-id <TASK_ID> --format onnx          # needs: pip install 
 | Format | File | Load with | Notes |
 |---|---|---|---|
 | `pt2` | `model.pt2` | `torch.export.load(path).module()` | Recommended by PyTorch. No extra dependency |
-| `torchscript` | `model.torchscript.pt` | `torch.jit.load(path)` | `torch.jit` is deprecated. Tracing freezes data-dependent control flow |
+| `torchscript` | `model.torchscript.pt` | `torch.jit.load(path)` | `torch.jit` is deprecated, and removed from torch 2.16 (the export then fails: use `pt2`). Tracing freezes data-dependent control flow |
 | `onnx` | `model.onnx` | ONNX Runtime and others | Needs `onnx` + `onnxscript`, not installed by MARS-Rec. Checked with `onnxruntime` when it is installed |
 
 How it works:
