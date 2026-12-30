@@ -16,6 +16,7 @@ from mars_rec.tradeoff import (
     Budget,
     aggregate_seeds,
     budget_selection,
+    grid_rows,
     pareto_front,
     pareto_mask,
     parse_budget,
@@ -464,3 +465,86 @@ def test_parse_family_map_and_map_groups():
     assert renamed.tolist() == ["Lam", "Fair", "other"] and unmatched == ["x"]
     with pytest.raises(ValueError, match="unterminated"):
         parse_family_map("(=x")
+
+
+# ---------------------------------------------------------------------------
+# A run ranked through its grid's identity row (issue #102)
+# ---------------------------------------------------------------------------
+
+# "Old" was trained without val ranking metrics; its grid evaluated them
+OLD_GRID = [
+    ("identity", "identity", (0.40, 0.10), (0.35, 0.12)),
+    ("fair__strength=1", "fair", (0.20, 0.05), (0.20, 0.05)),
+]
+IDENTITY_ARGS = ("--budget", "exposure_tv@10<=0.3", "--include-rerank-grids", "--include-identity")
+
+
+class TestIdentityCandidates:
+    @pytest.fixture
+    def grids(self, results_dir):
+        _write_grid(results_dir / "Base", "g", GRID)
+        _write_grid(results_dir / "Old", "g", OLD_GRID)
+        return results_dir
+
+    def _chosen_rows(self, res):
+        assert res.exit_code == 0, res.output
+        chosen = res.output.split("Chosen runs:")[1]
+        return [line.split() for line in chosen.splitlines()[2:] if line.strip()]
+
+    def test_grid_rows_identity_in_run_group(self):
+        summary = pd.DataFrame(
+            [
+                {"split": split, "config": c, "family": f, "ndcg@10": (v if split == "val" else t)[0]}
+                for c, f, v, t in GRID
+                for split in ("val", "test")
+            ]
+        )
+        for by_family in (False, True):
+            got = grid_rows(
+                summary, ["ndcg@10"], "R", "Base", "k", "g", include_identity=True, group_by_family=by_family
+            )
+            identity = next(r for r in got if r["config"] == "g/identity")
+            assert identity["group"] == "Base" and identity["source"] == "identity"
+            assert identity["_config"] == "k|g|identity" and identity["val:ndcg@10"] == 0.32
+
+    def test_run_without_val_metrics_ranked_by_identity(self, grids):
+        res = _results(*IDENTITY_ARGS)
+        rows = self._chosen_rows(res)
+        top = rows[0]
+        # Old's identity (val 0.40) beats Base's (0.32) in group Base; test values from the grid
+        assert top[2:5] == ["Base", "0.3500", "Old/g/identity"] and top[-1] == "g/identity"
+        assert "2 run(s) represented by their grid's identity row" in res.output
+        assert not any(r[3] == "Base" and r[-1] == "score)" for r in rows)  # Base's run row replaced
+        assert "without validation ranking metrics" not in res.output  # Old no longer dropped
+
+    def test_family_grouping_keeps_run_group(self, grids):
+        rows = self._chosen_rows(_results(*IDENTITY_ARGS, "--grid-group", "family"))
+        groups = {r[2] for r in rows}
+        assert "Base" in groups and "identity" not in groups and "fair" in groups
+
+    def test_default_leaves_identity_out(self, grids):
+        res = _results(*IDENTITY_ARGS[:-1])
+        assert res.exit_code == 0 and "identity" not in res.output
+
+    def test_seeds_merged(self, grids):
+        _write_run(grids, "Base2", "models.Base", {}, 2, (0.30, 0.20), (0.29, 0.21))
+        _write_grid(grids / "Base2", "g", [("identity", "identity", (0.30, 0.20), (0.28, 0.22))])
+        # tv >= 0.2 on val leaves Old's identity (0.10) out of group Base
+        res = _results("--budget", "exposure_tv@10>=0.2", *IDENTITY_ARGS[2:], "--group-seeds")
+        assert res.exit_code == 0, res.output
+        chosen = res.output.split("Chosen runs:")[1]
+        # Base (seed 1) and Base2 (seed 2) identity rows -> one mean ± std row, test (0.30 + 0.28) / 2
+        assert "0.2900 ± 0.0141" in chosen
+        assert "with and without a grid identity row" not in res.stderr
+
+    def test_mixed_seeds_warn(self, grids):
+        _write_run(grids, "Base2", "models.Base", {}, 2, (0.30, 0.20), (0.29, 0.21))
+        res = _results(*IDENTITY_ARGS, "--group-seeds")
+        assert res.exit_code == 0, res.output
+        assert "1 configuration(s) have seeds with and without a grid identity row" in res.stderr
+
+    def test_errors(self, grids):
+        res = _results("--budget", "exposure_tv@10<=0.3", "--include-identity")
+        assert res.exit_code != 0 and "needs --include-rerank-grids" in res.output
+        res = _results("--include-identity")
+        assert res.exit_code != 0 and "need --pareto or --budget" in res.output

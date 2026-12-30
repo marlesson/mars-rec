@@ -821,6 +821,13 @@ def list_runs(project, limit):
     help="With --budget / --pareto: rename groups, 'regex=label,...' (first full match wins), e.g. "
     "'fairco_mix.*=FairCo (mix)'; groups mapped to one label are selected together.",
 )
+@click.option(
+    "--include-identity",
+    is_flag=True,
+    help="With --include-rerank-grids: a run whose grid has an 'identity' row (the model's own ranking) is a "
+    "candidate through that row instead of its run row: same validation queries as the grid configurations, "
+    "and the grid's cut-offs (e.g. @1 when training tracked only @10). Kept in the run's own group.",
+)
 def results(
     project,
     metric,
@@ -838,6 +845,7 @@ def results(
     rerank_grids,
     grid_group,
     family_map,
+    include_identity,
 ):
     """Compare results across training runs.
 
@@ -878,13 +886,15 @@ def results(
                 rerank_grids=rerank_grids,
                 grid_group=grid_group,
                 family_map=family_map,
+                include_identity=include_identity,
             )
         except ValueError as exc:
             raise click.UsageError(str(exc)) from exc
         return
-    if plot_path or group_by or rerank_grids or family_map or grid_group != "run":
+    if plot_path or group_by or rerank_grids or family_map or grid_group != "run" or include_identity:
         raise click.UsageError(
-            "--plot / --group-by / --include-rerank-grids / --grid-group / --family-map need --pareto or --budget."
+            "--plot / --group-by / --include-rerank-grids / --grid-group / --family-map / --include-identity "
+            "need --pareto or --budget."
         )
 
     if not runs:
@@ -1005,12 +1015,14 @@ def _rerank_grid_summaries(run_dir: str, name: str):
     return out
 
 
-def _tradeoff_frame(runs, metrics, group_by, group_seeds, rerank_grids=None, grid_group="run"):
+def _tradeoff_frame(runs, metrics, group_by, group_seeds, rerank_grids=None, grid_group="run", include_identity=False):
     """One row per run (or per configuration with ``group_seeds``): ``val:<m>`` / ``test:<m>`` columns.
 
     With ``rerank_grids``, the runs' reranker-grid configurations are added as rows
     (:func:`mars_rec.tradeoff.grid_rows`), grouped by ``<run group>/<family>``, or
-    by family alone with ``grid_group="family"``.
+    by family alone with ``grid_group="family"``. With ``include_identity`` a run
+    whose grid has an ``identity`` row is represented by that row (one per grid)
+    instead of its run row; ``frame.attrs["replaced_runs"]`` counts those runs.
     """
     import pandas as pd
 
@@ -1023,35 +1035,52 @@ def _tradeoff_frame(runs, metrics, group_by, group_seeds, rerank_grids=None, gri
         except re.error as exc:
             raise ValueError(f"--group-by {group_by!r}: {exc}") from exc
     rows = []
+    replaced = 0
+    replaced_by_config = {}  # configuration -> set of "replaced" flags of its seeds
     for run in runs:
         p = run["params"]
-        rows.append(
-            {
-                "task_id": run["task_id"],
-                "group": _run_group(p, group_by),
-                "_config": configuration_key(p) if group_seeds else run["task_id"],
-                "source": "run",
-                "base": run["task_id"],
-                "config": "(model score)",
-                **split_metrics(run["best_metrics"], run.get("val_eval"), metrics),
-            }
-        )
+        run_row = {
+            "task_id": run["task_id"],
+            "group": _run_group(p, group_by),
+            "_config": configuration_key(p) if group_seeds else run["task_id"],
+            "source": "run",
+            "base": run["task_id"],
+            "config": "(model score)",
+            **split_metrics(run["best_metrics"], run.get("val_eval"), metrics),
+        }
+        extra = []
         if rerank_grids:
             for grid, summary in _rerank_grid_summaries(run["path"], rerank_grids):
-                rows.extend(
+                extra.extend(
                     grid_rows(
                         summary,
                         metrics,
                         run["task_id"],
-                        rows[-1]["group"],
-                        rows[-1]["_config"],
+                        run_row["group"],
+                        run_row["_config"],
                         grid,
+                        include_identity=include_identity,
                         group_by_family=grid_group == "family",
                     )
                 )
+        has_identity = any(r["source"] == "identity" for r in extra)
+        if not has_identity:
+            rows.append(run_row)
+        replaced += has_identity
+        if include_identity and group_seeds:
+            replaced_by_config.setdefault(run_row["_config"], set()).add(has_identity)
+        rows.extend(extra)
+    mixed = [key for key, flags in replaced_by_config.items() if len(flags) > 1]
+    if mixed:
+        click.echo(
+            f"Warning: {len(mixed)} configuration(s) have seeds with and without a grid identity row; their seeds "
+            "are not merged (the run rows and the identity rows use different validation queries).",
+            err=True,
+        )
     frame = pd.DataFrame(rows)
     if group_seeds and len(frame):
         frame = aggregate_seeds(frame, "_config")
+    frame.attrs["replaced_runs"] = replaced
     return frame
 
 
@@ -1080,6 +1109,7 @@ def _tradeoff_report(
     rerank_grids=None,
     grid_group="run",
     family_map=None,
+    include_identity=False,
 ):
     """``mars-rec results --pareto / --budget``."""
     import pandas as pd
@@ -1098,6 +1128,7 @@ def _tradeoff_report(
             rerank_grids,
             grid_group,
             family_map,
+            include_identity,
         )
 
 
@@ -1114,6 +1145,7 @@ def _tradeoff_report_body(
     rerank_grids=None,
     grid_group="run",
     family_map=None,
+    include_identity=False,
 ):
     import pandas as pd
 
@@ -1134,6 +1166,8 @@ def _tradeoff_report_body(
         raise ValueError("--plot draws the Pareto front: it needs --pareto.")
     if grid_group != "run" and not rerank_grids:
         raise ValueError("--grid-group groups reranker-grid configurations: it needs --include-rerank-grids.")
+    if include_identity and not rerank_grids:
+        raise ValueError("--include-identity uses the reranker grids' identity rows: it needs --include-rerank-grids.")
     mapping = parse_family_map(family_map)
     objectives = parse_objectives(pareto) if pareto else [parse_objective(objective)]
     budget_spec = parse_budget(budget) if budget else None
@@ -1141,14 +1175,17 @@ def _tradeoff_report_body(
     if not runs:
         click.echo("No training runs found.")
         return
-    frame = _tradeoff_frame(runs, list(dict.fromkeys(metrics)), group_by, group_seeds, rerank_grids, grid_group)
+    frame = _tradeoff_frame(
+        runs, list(dict.fromkeys(metrics)), group_by, group_seeds, rerank_grids, grid_group, include_identity
+    )
+    replaced = frame.attrs.get("replaced_runs", 0)
     if mapping and len(frame):
         frame["group"], unmatched = map_groups(frame["group"], mapping)
         for pattern in unmatched:
             click.echo(f"Warning: --family-map pattern {pattern!r} matches no group", err=True)
     if rerank_grids:
         n_grid = int((frame["source"] == "grid").sum())
-        if not n_grid:
+        if not n_grid and not replaced:
             raise ValueError(
                 f"no reranker grid {'' if rerank_grids == 'all' else repr(rerank_grids) + ' '}in the listed runs "
                 "(mars-rec evaluate --reranker-grid writes eval/<name>/rerank/summary.csv)"
@@ -1158,6 +1195,11 @@ def _tradeoff_report_body(
             "validation evaluation (sample_size_eval queries), the runs' from the kept epoch "
             "(val_ranking_sample_size queries).\n"
         )
+        if include_identity:
+            click.echo(
+                f"{replaced} run(s) represented by their grid's identity row instead of the run row "
+                "(same validation queries as the grid configurations).\n"
+            )
         if grid_group == "family":
             click.echo(
                 "Grid configurations grouped by family across base runs: each group chooses among more "
