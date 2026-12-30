@@ -124,9 +124,13 @@ install-locked:
 
 ## Audit pinned dependencies for known CVEs.
 ## Reads requirements.lock so it audits exactly what ships in the image.
+## AUDIT_IGNORE lists advisories with no fixed release yet; each entry names the
+## package and must be removed (with a lock bump) as soon as a fix is published.
+##   CVE-2026-137940: pillow 13.0.0 (transitive, via matplotlib); no fixed version yet.
+AUDIT_IGNORE ?= CVE-2026-137940
 audit:
 	$(PIP) install pip-audit
-	$(PYTHON) -m pip_audit -r requirements.lock --strict
+	$(PYTHON) -m pip_audit -r requirements.lock --strict $(foreach id,$(AUDIT_IGNORE),--ignore-vuln $(id))
 
 test:
 	$(PYTEST) $(TESTS)

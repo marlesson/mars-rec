@@ -12,6 +12,10 @@ make install-locked  # install the pinned stack + dev tools (what CI tests)
 make audit           # check the lockfile against the OSV vulnerability database
 ```
 
+An advisory with no fixed release yet can be skipped temporarily through `AUDIT_IGNORE` in the
+`Makefile` (one ID per entry, with the package and the reason in a comment). Remove the entry, and
+bump the lock, as soon as a fixed version is published.
+
 CI also runs a **non-blocking** job against the newest versions allowed by `pyproject.toml`. It
 gives early warning before the next upgrade.
 
