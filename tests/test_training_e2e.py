@@ -557,8 +557,8 @@ class TestCliOnTrainedRun:
         )
         with open(out) as f:
             payload = json.load(f)
-        assert set(payload) == {"top_k", "k", "user", "time", "top10s"}
-        assert payload["k"] == 3 and payload["top10s"] == payload["top_k"]
+        assert set(payload) == {"top_k", "k", "user", "time"}
+        assert payload["k"] == 3
 
     def test_predict_without_legacy_key(self, trained_run, tmp_path):
         out = tmp_path / "result.json"
@@ -575,7 +575,16 @@ class TestCliOnTrainedRun:
             "--no-legacy-top10s",
         )
         with open(out) as f:
-            assert set(json.load(f)) == {"top_k", "k", "user", "time"}
+            assert set(json.load(f)) == {"top_k", "k", "user", "time"}  # accepted and ignored since 0.3.0
+
+    def test_predict_legacy_key_removed(self, trained_run):
+        from click.testing import CliRunner
+
+        from mars_rec import cli as cli_mod
+
+        args = ["predict", "--model-dir", str(trained_run.task_dir), "--data", str(trained_run.test_csv)]
+        result = CliRunner().invoke(cli_mod.cli, [*args, "--legacy-top10s"])
+        assert result.exit_code != 0 and "removed in 0.3.0" in result.output
 
     def test_visualize_svg_to_custom_path(self, trained_run, tmp_path):
         out = tmp_path / "arch.svg"
