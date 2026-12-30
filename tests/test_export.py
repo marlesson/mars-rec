@@ -12,7 +12,7 @@ import torch
 from click.testing import CliRunner
 
 from mars_rec import cli as cli_mod
-from mars_rec.export import ExportError, example_inputs, export_model, get_export_dir
+from mars_rec.export import ExportError, example_inputs, export_model, get_export_dir, torchscript_available
 from mars_rec.inference import load_trained_model
 from mars_rec.meta_config import Column, IOType, ProjectConfig
 from tests._fixtures.dummy_project import DummyPrep, InteractionsDataset
@@ -49,7 +49,12 @@ def _reference(task_dir, inputs):
         return model(*inputs)
 
 
-@pytest.mark.parametrize("fmt", ["pt2", "torchscript"])
+needs_torchscript = pytest.mark.skipif(
+    not torchscript_available(), reason="this torch no longer ships TorchScript (torch.jit.trace)"
+)
+
+
+@pytest.mark.parametrize("fmt", ["pt2", pytest.param("torchscript", marks=needs_torchscript)])
 def test_export_reloads_and_matches_the_model(trained, tmp_path, fmt):
     task_dir, _ = trained
     manifest = export_model(task_dir, fmt=fmt, output_dir=str(tmp_path))
@@ -153,6 +158,13 @@ def test_data_rows_cannot_provide_item_metadata(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def test_torchscript_unavailable_is_a_clear_error(trained, tmp_path, monkeypatch):
+    monkeypatch.delattr(torch.jit, "trace", raising=False)
+    with pytest.raises(ExportError, match="no longer ships TorchScript.*pt2"):
+        export_model(trained[0], fmt="torchscript", output_dir=str(tmp_path))
+
+
+@needs_torchscript
 def test_cli_export(trained, tmp_path):
     result = CliRunner().invoke(
         cli_mod.cli, ["export", "--model-dir", trained[0], "--format", "torchscript", "--output", str(tmp_path)]

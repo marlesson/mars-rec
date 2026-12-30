@@ -11,7 +11,8 @@ Formats:
 - ``pt2`` (default): :func:`torch.export.export`, saved with
   :func:`torch.export.save`; load with ``torch.export.load(path).module()``.
   The format PyTorch recommends, with no extra dependency.
-- ``torchscript``: :func:`torch.jit.trace`; load with :func:`torch.jit.load`.
+- ``torchscript``: :func:`torch.jit.trace`; load with :func:`torch.jit.load`. Not
+  available from torch 2.16 (TorchScript removed): the export fails with a clear error.
   For runtimes that still need TorchScript (PyTorch deprecates ``torch.jit``).
   Tracing records one execution path, so data-dependent control flow is frozen.
 - ``onnx``: :func:`torch.onnx.export`. Needs the ``onnx`` and ``onnxscript``
@@ -183,11 +184,21 @@ def _dynamic_shapes(model: nn.Module, n_inputs: int) -> Dict[str, Any]:
     return shapes
 
 
+def torchscript_available() -> bool:
+    """Whether this torch still ships TorchScript tracing (removed in torch 2.16)."""
+    return hasattr(torch.jit, "trace")
+
+
 def _export(model: nn.Module, inputs: Tuple[torch.Tensor, ...], fmt: str, path: str, names: List[str]) -> None:
     if fmt == "pt2":
         program = torch.export.export(model, inputs, dynamic_shapes=_dynamic_shapes(model, len(inputs)))
         torch.export.save(program, path)
     elif fmt == "torchscript":
+        if not torchscript_available():
+            raise ExportError(
+                f"torch {torch.__version__} no longer ships TorchScript (torch.jit.trace): "
+                "use --format pt2 (torch.export) or onnx"
+            )
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message=".*torch.jit.*deprecated.*")
             traced = torch.jit.trace(model, inputs, check_trace=False)
