@@ -2100,8 +2100,9 @@ def _compare_aligned(aligned_by_seed, ids, metrics, test_name, n_resamples, leve
 @click.option("--device", default="cpu", help="Device for inference (cpu, cuda, cuda:0, ...).")
 @click.option(
     "--legacy-top10s/--no-legacy-top10s",
-    default=True,
-    help="Also write the item lists under the deprecated `top10s` key (removed in 0.3.0). Read `top_k` instead.",
+    default=None,
+    hidden=True,
+    help="Removed in 0.3.0 (result.json has only `top_k`). --no-legacy-top10s is accepted and ignored.",
 )
 @_reranker_options
 def predict(
@@ -2114,6 +2115,8 @@ def predict(
     if cwd not in sys.path:
         sys.path.insert(0, cwd)
 
+    if legacy_top10s:
+        raise click.UsageError("--legacy-top10s was removed in 0.3.0: result.json has only 'top_k' (same lists).")
     if model_dir is None and task_id is None:
         click.echo("Error: Provide either --model-dir or --task-id.", err=True)
         raise SystemExit(1)
@@ -2134,7 +2137,6 @@ def predict(
         batch_size=batch_size,
         k=top_k,
         device=device,
-        legacy_top10s=legacy_top10s,
         reranker=reranker,
         reranker_params=reranker_params,
         rerank_depth=rerank_depth,

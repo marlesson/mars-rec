@@ -444,7 +444,7 @@ def run_inference(
     batch_size: int = 128,
     k: int = 10,
     device: str = "cpu",
-    legacy_top10s: bool = True,
+    legacy_top10s: Optional[bool] = None,
     reranker: Optional[Any] = None,
     reranker_params: Optional[Dict[str, Any]] = None,
     rerank_depth: int = 100,
@@ -466,9 +466,9 @@ def run_inference(
         batch_size: Rows per forward pass.
         k: Items per user.
         device: Torch device.
-        legacy_top10s: Also write the list under the deprecated ``top10s`` key
-            (the name predates ``k``). It doubles the list in the file and will
-            be removed in 0.3.0; read ``top_k`` instead.
+        legacy_top10s: Removed in 0.3.0: the deprecated ``top10s`` copy of
+            ``top_k`` is no longer written. ``False`` is accepted and ignored;
+            ``True`` raises ``ValueError``.
         reranker: A :class:`mars_rec.reranking.Reranker` instance or the dotted
             path of a subclass. The model's top ``rerank_depth`` items per row are
             re-ranked and the first ``k`` served. Rows are replayed in timestamp
@@ -482,6 +482,8 @@ def run_inference(
     Returns:
         The result dict that was written.
     """
+    if legacy_top10s:
+        raise ValueError("legacy_top10s was removed in 0.3.0: result.json has only 'top_k' (same lists).")
     t0 = time.time()
 
     # --- 1. Load model ---
@@ -607,12 +609,6 @@ def run_inference(
     }
     if reranker_obj is not None:
         result["reranker"] = {**reranker_obj.describe(), "depth": max(k, int(rerank_depth))}
-    if legacy_top10s:
-        result["top10s"] = top_k
-        logger.warning(
-            "result.json also holds the deprecated 'top10s' key (removed in 0.3.0): read 'top_k'. "
-            "Pass --no-legacy-top10s to drop it now."
-        )
 
     with open(output_path, "w") as f:
         json.dump(result, f, indent=2, default=str)

@@ -86,8 +86,7 @@ mars-rec predict \
   "top_k":  [[101, 57, 9], ["…"]],
   "k":      3,
   "user":   [1, 2],
-  "time":   12.34,
-  "top10s": [[101, 57, 9], ["…"]]
+  "time":   12.34
 }
 ```
 
@@ -103,9 +102,8 @@ mars-rec predict \
 `--data` accepts `.parquet` or `.csv`. Keep in mind:
 
 - `top_k[i]` holds the items for `user[i]`, best first, and `k` is the `--top-k` that was used;
-- `top10s` is a deprecated copy of `top_k`, named before `--top-k` existed. It is written by default
-  for backward compatibility and will be removed in 0.3.0. Read `top_k`, and pass
-  `--no-legacy-top10s` to drop the copy now, which halves the file;
+- before 0.3.0 the file also held `top10s`, a copy of `top_k`; it was removed in 0.3.0 (read
+  `top_k`). `--no-legacy-top10s` is still accepted and ignored, `--legacy-top10s` is an error;
 - the result never contains [reserved index slots](../concepts/index-mapping.md#reserved-slots):
   unknown / `NaN` / pad logits are masked before the top-k is taken, so every user gets `k` real items
   (when the catalogue has at least `k` items).
