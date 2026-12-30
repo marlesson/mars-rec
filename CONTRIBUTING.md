@@ -62,8 +62,8 @@ Releases are published to [PyPI](https://pypi.org/project/mars-rec/) by the `Rel
 2. After it is merged, tag the merge commit on `main` and push the tag:
    ```bash
    git switch main && git pull
-   git tag -a v0.2.0 -m "v0.2.0"
-   git push origin v0.2.0
+   git tag -a v0.3.0 -m "v0.3.0"
+   git push origin v0.3.0
    ```
 3. The workflow checks that the tag matches `__version__`, builds the sdist + wheel, smoke-tests the wheel,
    publishes to PyPI (job environment `pypi`) and creates a GitHub Release with generated notes.
